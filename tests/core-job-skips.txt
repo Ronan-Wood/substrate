@@ -28,6 +28,10 @@ tests.test_html_probe::test_docling_walks_no_word_the_probe_lacks
 # Docling's LaTeX reader, run on the include forms and on the private copy (SUBSTRATE_DOCLING_TESTS=1).
 tests.test_ingest_snapshot::test_every_include_docling_s_latex_reader_follows_is_refused
 tests.test_ingest_snapshot::test_docling_converting_the_copy_opens_nothing_beside_the_source
+# Docling's readers, run on every format the conversion cache keeps (SUBSTRATE_DOCLING_TESTS=1).
+tests.test_convert_cache::test_the_engine_digest_covers_what_a_worker_loads_converting_with_docling
+tests.test_convert_cache::test_the_markdown_of_a_cached_format_does_not_depend_on_the_file_s_name
+tests.test_convert_cache::test_each_cached_format_reads_nothing_beside_its_source
 
 # macOS: Finder's Locked flag, F_FULLFSYNC, BSD find and xattr(1), a case-insensitive volume.
 tests.test_amend::test_a_finder_locked_note_is_refused_at_plan_not_at_the_rename

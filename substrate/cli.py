@@ -405,7 +405,8 @@ def _ingest_converted(args: argparse.Namespace, src: Path, spec, models: Path | 
     try:
         conv = convert.to_markdown(snap.path, spec, models=models, quarantine=blobs.root,
                                    retry_quarantined=getattr(args, "retry_quarantined", False),
-                                   checksum=snap.checksum)
+                                   checksum=snap.checksum,
+                                   reconvert=getattr(args, "reconvert", False))
     except convert.ConversionRefused as e:
         print(f"\nFATAL (conversion): {e}", file=sys.stderr)
         return 3
@@ -2458,10 +2459,11 @@ def cmd_blobs(args: argparse.Namespace) -> int:
     try:
         store = blobs.root()
         if args.blobs_cmd == "status":
-            from substrate.extract import conversion_quarantine
+            from substrate.extract import conversion_quarantine, convert_cache
 
             st = life.status(args.registry, store)
             st["quarantine"] = conversion_quarantine.listing(store)
+            st["convert_cache"] = convert_cache.summary(store)
             if args.json:
                 print(json.dumps(st, indent=2))
                 return 0
@@ -2481,6 +2483,14 @@ def cmd_blobs(args: argparse.Namespace) -> int:
                      if st["quarantine"] else ""))
             for row in st["quarantine"]:
                 print(f"  {row['checksum'][:12]}…  {row['format']}  {row['fault']}  {row['at']}")
+            cc = st["convert_cache"]
+            print(f"conversion cache: {cc['entries']} entr{'y' if cc['entries'] == 1 else 'ies'}, "
+                  f"{_mb(cc['bytes'])}  ·  "
+                  + (f"{cc['stale']} stale" if cc["stale"] is not None else "stale unknown here")
+                  + f"  ·  {len(cc['orphaned'])} whose original is not stored")
+            for checksum in cc["orphaned"]:
+                print(f"  {checksum}  cached, original not stored; only `substrate blobs forget` "
+                      "removes it, and that also keeps ingest from storing these bytes again")
             for c in st["still_held"]:
                 print(f"STILL HELD  : {c} was forgotten but is still stored; `substrate blobs "
                       "forget` it again", file=sys.stderr)
@@ -2495,8 +2505,9 @@ def cmd_blobs(args: argparse.Namespace) -> int:
             return 0
         if args.blobs_cmd == "forget":
             had = blobs.forget(args.checksum, store=store)
-            print(f"forgot {args.checksum}: " + ("deleted, and tombstoned so ingest will not "
-                  "re-add it" if had else "not held; tombstoned so ingest will not add it"))
+            print(f"forgot {args.checksum}: " + ("deleted, with what was derived from it, and "
+                  "tombstoned so ingest will not re-add it" if had else "not held; anything "
+                  "derived from it deleted, and tombstoned so ingest will not add it"))
             return 0
         if args.blobs_cmd == "gc":
             if not args.unreferenced:
@@ -3082,6 +3093,12 @@ def main(argv: list[str] | None = None) -> int:
     ing.add_argument("--retry-quarantined", action="store_true",
                      help="convert a file again that an earlier ingest quarantined, after the "
                           "converter hung, crashed or answered garbage on it twice")
+    ing.add_argument("--reconvert", action="store_true",
+                     help="convert in a worker even where the conversion cache holds this file's "
+                          "markdown, and keep the new conversion in its place. One that is refused "
+                          "keeps nothing, and the cached conversion stays as it was. One that "
+                          "faults twice quarantines the file as any ingest does; "
+                          "--retry-quarantined then reads the cached conversion again")
     ing.add_argument("--docling-models", default=None, metavar="DIR",
                      help="a folder holding docling's layout and table models. Optional: without it, "
                           "or when the folder is not there, a PDF is read from its own text layer and "
@@ -3246,8 +3263,9 @@ def main(argv: list[str] | None = None) -> int:
     bst = blsub.add_parser("status", help="what the store holds and what notes name")
     bst.add_argument("--registry", default=None)
     bst.add_argument("--json", action="store_true")
-    bfg = blsub.add_parser("forget", help="delete one blob and tombstone it, so ingest will not "
-                                          "re-add it")
+    bfg = blsub.add_parser("forget", help="delete one blob, its cached conversions and its "
+                                          "conversion quarantine record, and tombstone it so "
+                                          "ingest will not re-add it")
     bfg.add_argument("checksum")
     bfg.set_defaults(registry=None)
     bgc = blsub.add_parser("gc", help="plan-then-confirm removal of blobs no note names")

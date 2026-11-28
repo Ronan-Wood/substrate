@@ -9,6 +9,21 @@ Every release of the engine, newest first. The format follows
 
 ### Added
 
+- **A converted file ingested again starts no worker.** The worker's markdown is kept in the blob
+  store, at `convert/cache/<checksum>/`, for DOCX, PPTX, XLSX, HTML, CSV, WebVTT, AsciiDoc, email
+  and EPUB.
+  - It is reused only for the same bytes, format, installed distributions, interpreter, engine
+    conversion code and models folder named or not, and every gate runs on it again.
+  - An entry that cannot be trusted or fails its gate is discarded, and the file converted afresh.
+  - `ingest --reconvert` converts in a worker anyway and replaces the entry. One that is refused
+    leaves the entry as it was; one that faults twice quarantines the file as any ingest does,
+    and `--retry-quarantined` then reads the entry again.
+  - `blobs status` counts the entries and the stale ones, and lists those whose original is no
+    longer stored, which only `blobs forget` removes. LaTeX, images and PDFs are not cached.
+- **`blobs forget` also removes what was derived from the bytes:** their cached conversions and
+  their conversion quarantine record. A forgotten file that faults the converter when it is
+  ingested again gets its two attempts again, and is quarantined again; a second `forget` removes
+  that record too.
 - **A vault's manifest may declare `skip`,** the file and folder names compose never indexes in
   that vault. The list used to be fixed: `_meta.md`, `structure.md`, `MEMORY.md`, `log.md`,
   `WRITING.md` and anything under `99-templates/`. That list is now the default, so a vault that

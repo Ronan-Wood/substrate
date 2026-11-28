@@ -51,6 +51,21 @@ path where `/proc` says so. A file whose size or modification time moves while i
 refused. A LaTeX source that includes another file is refused, so nothing beside a source is read;
 figures are not read either.
 
+A converted file's markdown is kept in the blob store's conversion cache, under the store's private
+modes and its refusal of a synced folder, and `blobs forget` removes it with the original. An entry
+is read only as a private regular file of yours in the exact shape, reached through no link, and
+every gate runs on it again. It is keyed by the checksum of the ingest's private copy, which is
+what the worker converts. LaTeX is not cached.
+
+Unlike a blob, an entry is not checked against its content: its key can be computed by anyone, and
+nothing proves its text came from its file. The coverage gate catches text an entry lost against
+the source, not text added to it, and wherever no probe measures the file only the non-empty gate
+runs: always for AsciiDoc, email and EPUB, and for the other formats when their probe fails or
+reads no words. So anything running as you can plant text in an entry, and it is then served for
+that file's checksum to every vault that shares the store, until the file is forgotten or
+reconverted (`ingest --reconvert`) with a conversion that is kept. An entry outlives its original when the original is removed by
+`blobs gc` or was never stored; `blobs status` lists those, and only `blobs forget` removes them.
+
 ## Supported versions
 
 The latest release. Fixes go into the next release rather than to older versions.
