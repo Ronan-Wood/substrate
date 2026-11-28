@@ -34,3 +34,13 @@ def test_pages_is_refused_before_reading_a_non_pdf_source(tmp_path, filename, to
     assert "--pages is PDF only" in stderr
     assert token in stderr
     assert not out_dir.exists()
+
+
+def test_an_empty_pages_value_is_refused_too(tmp_path):
+    src = tmp_path / "note.md"
+    src.write_text("a body that must not be ingested", encoding="utf-8")
+
+    code, _stdout, stderr = _ingest(str(src), "--out", str(tmp_path / "out"), "--pages", "")
+
+    assert code == 2
+    assert "--pages is PDF only" in stderr
