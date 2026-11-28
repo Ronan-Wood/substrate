@@ -119,7 +119,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             print(f"FATAL (format): {e}", file=sys.stderr)
             return 2
 
-    if args.pages and spec.arm != "pdf":
+    if args.pages is not None and spec.arm != "pdf":
         print(f"FATAL: --pages is PDF only; {spec.token} cannot be read by page range", file=sys.stderr)
         return 2
 
