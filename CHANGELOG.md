@@ -279,6 +279,7 @@ Every release of the engine, newest first. The format follows
 
 ### Fixed
 
+- `ingest --pages` now refuses the option with exit 2 and one line naming the option and the source format when the input is not a PDF. Before, the range was silently ignored and the whole document was ingested.
 - **An ingest reads a PDF or a converted document once,** into a private copy that the readers,
   the conversion worker, the coverage probes and the blob store all take, so the checksum, the text
   and the stored original are of the same bytes. Before, the file was read by name at each step,
