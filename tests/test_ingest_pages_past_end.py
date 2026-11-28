@@ -24,6 +24,20 @@ def _two_page_pdf(path: Path) -> Path:
     return path
 
 
+def test_unreadable_pdf_with_pages_is_a_read_error(tmp_path, capsys):
+    pdf = tmp_path / "not-a-pdf.pdf"
+    pdf.write_bytes(b"this is not a PDF")
+    out_dir = tmp_path / "out"
+    args = argparse.Namespace(pages="1-2", out=str(out_dir), doc_class="reference-frozen")
+    snap = SimpleNamespace(path=pdf)
+
+    code = cli._ingest_pdf(args, pdf, None, snap)
+
+    assert code == 2
+    assert "FATAL (read)" in capsys.readouterr().err
+    assert not out_dir.exists()
+
+
 @pytest.mark.parametrize("with_models", [False, True])
 def test_pages_past_the_last_page_is_exit_2_before_any_output(tmp_path, capsys, with_models):
     pdf = _two_page_pdf(tmp_path / "two-pages.pdf")

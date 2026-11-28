@@ -211,8 +211,12 @@ def _ingest_pdf(args: argparse.Namespace, pdf: Path, models: Path | None, snap) 
         # --out or starting either reader.
         import pypdfium2 as pdfium
 
-        with pdfium.PdfDocument(str(snap.path)) as d:
-            count = len(d)
+        try:
+            with pdfium.PdfDocument(str(snap.path)) as d:
+                count = len(d)
+        except pdfium.PdfiumError as e:
+            print(f"\nFATAL (read): {e}", file=sys.stderr)
+            return 2
         if pages[0] > count:
             print(
                 f"FATAL: --pages starts at page {pages[0]} but the PDF has {count} "
