@@ -8,7 +8,7 @@ they are.
 
 | aspect | here |
 |---|---|
-| layout | `<root>/sha256/<ab>/<checksum>`, one fan-out level. `<root>/tmp/` stages writes; `<root>/tombstones/<checksum>` records a `forget`; `<root>/.lock` serializes writers; `<root>/convert/quarantine/<checksum>.json` records a file the conversion worker failed on twice (`extract.conversion_quarantine`) |
+| layout | `<root>/sha256/<ab>/<checksum>`, one fan-out level. `<root>/tmp/` stages writes; `<root>/tombstones/<checksum>` records a `forget`; `<root>/.lock` serializes writers; `<root>/convert/quarantine/<checksum>.json` records a file the conversion worker failed on twice (`extract.conversion_quarantine`); `<root>/convert/cache/<checksum>/` holds a worker's accepted markdown of those bytes (`extract.convert_cache`) |
 | key | SHA-256 of the original's bytes, the same value a derived note declares as `source_sha256` |
 | contents | bytes only. Name, media type and origin live in the note's frontmatter |
 | privacy | every directory 0700, every blob 0400, created explicitly (`~/.substrate` is 0755, so nothing is inherited); every store entry owned by this user and carrying no extended ACL, since an inherited ACE grants what the mode bits deny |
@@ -32,8 +32,10 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import stat
 import sys
+import tempfile
 import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -440,10 +442,13 @@ def verified(checksum: str, *, store: Path | None = None) -> Path:
 
 
 def forget(checksum: str, *, store: Path | None = None) -> bool:
-    """Delete one blob, and any interrupted copy of it in `tmp/`, and tombstone it so ingest will
-    not silently re-add it. Returns whether a blob was held. The tombstone is written FIRST: a
-    crash between the two leaves a tombstoned blob, which the next `forget` finishes, never a
-    deleted blob that ingest would quietly bring back."""
+    """Delete one blob, any interrupted copy of it in `tmp/`, its cached conversions and its
+    conversion quarantine record, and tombstone it so ingest will not silently re-add it. Returns
+    whether a blob was held. Raises BlobError, after the blob is gone, for derived data that could
+    not be removed. The tombstone is written FIRST: a crash between the two leaves a tombstoned
+    blob, which the next `forget` finishes, never a deleted blob that ingest would quietly bring
+    back. Ingest still converts forgotten bytes, so one that faults the converter twice again is
+    quarantined again, and a second `forget` removes that record too."""
     store = store or root()
     stone = tombstone_path(store, checksum)
     with locked(store, exclusive=True):
@@ -466,7 +471,139 @@ def forget(checksum: str, *, store: Path | None = None) -> bool:
             with contextlib.suppress(OSError):
                 if _regular_sha256(leftover) == checksum:
                     leftover.unlink()
-        return remove(checksum, store=store)
+        failed = []
+        try:
+            had = remove(checksum, store=store)
+        except OSError as e:
+            # The unlink may have happened and only the folder's sync failed: then the blob is gone,
+            # and what was derived from it is removed all the same, the sync reported with it.
+            if _is_blob(blob_path(store, checksum)):
+                raise
+            had = True
+            failed.append(f"{blob_path(store, checksum).parent}: {e.strerror or e}")
+        # What is derived from the bytes goes after them, so it can never keep the original stored:
+        # the conversion cache's markdown and the conversion quarantine's record.
+        derived_from = (convert_cache_dir(store, checksum), convert_quarantine_path(store, checksum))
+        for derived in derived_from:
+            try:
+                _remove_derived(store, derived)
+            except (OSError, BlobError) as e:
+                failed.append(f"{derived}: {_said(e)}")
+        # Exclusive, so no record is mid-write: a temporary file there was left by a crash, and may
+        # hold this checksum's record. Every record write takes the lock shared, as `put` does.
+        try:
+            _remove_leftover_temps(store, convert_quarantine_dir(store))
+        except (OSError, BlobError) as e:
+            failed.append(f"{convert_quarantine_dir(store)}: "
+                          f"{_said(e)}")
+        if failed:
+            raise BlobError(f"{checksum} is forgotten and its blob removed, but not all that was "
+                            f"derived from it: {'; '.join(failed)}. Fix that and forget it again.")
+        return had
+
+
+def _said(e: Exception) -> str:
+    return str(e.strerror or e) if isinstance(e, OSError) else str(e)
+
+
+_TEMP = ".tmp-"   # `write_private`'s temporary files, named without the checksum they are for
+# A record write's temporary files before `write_private`, which an older engine may have left.
+_LEFT_TEMPS = (_TEMP, ".record-")
+
+
+def _remove_leftover_temps(store: Path, folder: Path) -> None:
+    """Remove `write_private`'s temporary files in `folder`, regular files reached through no link.
+    The caller holds the exclusive lock, so none is a write in progress."""
+    if not private_dirs(store, folder):
+        return
+    failed = []
+    for name in os.listdir(folder):
+        if name.startswith(_LEFT_TEMPS):
+            path = folder / name
+            try:
+                if stat.S_ISREG(os.lstat(path).st_mode):
+                    path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                failed.append(f"{name}: {e.strerror or e}")
+    if failed:
+        raise BlobError(f"could not remove {', '.join(failed)}")
+
+
+def convert_cache_root(store: Path) -> Path:
+    return store / "convert" / "cache"
+
+
+def convert_cache_dir(store: Path, checksum: str) -> Path:
+    """Where the conversion cache keeps a worker's markdown of these bytes (`convert_cache`).
+    Named here so `forget`, which holds the store's lock alone, removes it without importing it."""
+    _need_checksum(checksum)
+    return convert_cache_root(store) / checksum
+
+
+def convert_quarantine_dir(store: Path) -> Path:
+    return store / "convert" / "quarantine"
+
+
+def convert_quarantine_path(store: Path, checksum: str) -> Path:
+    """The conversion quarantine's record for these bytes (`extract.conversion_quarantine`)."""
+    _need_checksum(checksum)
+    return convert_quarantine_dir(store) / f"{checksum}.json"
+
+
+def private_dirs(store: Path, path: Path) -> bool:
+    """Whether every folder from `store` down to `path` exists as a real directory of this user's.
+    False when one is missing; BlobError when one is a link, not a directory, or another user's,
+    which no store write makes, so nothing is read or removed through it. Creates nothing."""
+    parts = path.relative_to(store).parts
+    p = store
+    for part in parts:
+        p = p / part
+        try:
+            st = os.lstat(p)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            raise BlobError(f"{p} is in the blob store but is not a directory.")
+        if st.st_uid != os.geteuid():
+            raise BlobError(f"{p} is in the blob store but is owned by another user.")
+    return True
+
+
+def _remove_derived(store: Path, path: Path) -> None:
+    """Remove `path`, a folder or a file, reached through no link. A link in its own place is
+    unlinked, never followed. A missing one, or one whose folder is missing, is no error."""
+    if not private_dirs(store, path.parent):
+        return
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def write_private(store: Path, path: Path, data: bytes) -> None:
+    """Write `data` to `path` in `store`, atomically and 0400: a private temporary file in the
+    same folder, made through `_ensure`, then renamed over whatever is there. Two writers racing
+    each leave a whole file; the last rename wins."""
+    folder = _ensure(store, *path.parent.relative_to(store).parts)
+    fd, tmp = tempfile.mkstemp(prefix=_TEMP, dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), _BLOB_MODE)
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    _fsync_dir(folder)
 
 
 def remove(checksum: str, *, store: Path) -> bool:

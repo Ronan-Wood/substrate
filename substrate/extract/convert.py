@@ -598,7 +598,8 @@ def docling_version() -> str:
 
 
 def to_markdown(src: Path, spec: FormatSpec, *, models: Path | None = None, log=print,
-                quarantine=None, retry_quarantined: bool = False, checksum: str) -> Conversion:
+                quarantine=None, retry_quarantined: bool = False, checksum: str,
+                reconvert: bool = False) -> Conversion:
     """Convert one non-PDF, non-markdown source to markdown. Raises ConversionRefused.
 
     `src` is the ingest's private copy (`snapshot`) and `checksum` its checksum.
@@ -612,6 +613,9 @@ def to_markdown(src: Path, spec: FormatSpec, *, models: Path | None = None, log=
     or None for none (`conversion_quarantine`). Also raises ConverterMissing, ConverterUnsupported
     and `worker_client.WorkerUnavailable` (exit 2), Quarantined (exit 3), and
     `worker_client.Interrupted` when Ctrl-C, SIGTERM or SIGHUP stops the conversion.
+
+    A format the conversion cache keeps (`convert_cache`) is read from it when this converter
+    converted these bytes before, and gated again; `reconvert` converts in a worker regardless.
 
     Every refusal names the format, the file and the specific reason. Nothing partial is returned:
     the caller either gets markdown that cleared both gates, or an exception.
@@ -662,9 +666,13 @@ def to_markdown(src: Path, spec: FormatSpec, *, models: Path | None = None, log=
         return Conversion(markdown=md, pages=reply["pages"], extractor=f"docling {docling}",
                           stats=stats, arm=f"docling-{spec.token}", source_sha256=checksum)
 
+    from substrate.extract import convert_cache
+
     return through_worker(src, spec, checksum=checksum, models=models, budget=budget,
                           work=work, accept=accept, quarantine=quarantine,
-                          retry_quarantined=retry_quarantined, log=log)
+                          retry_quarantined=retry_quarantined, log=log,
+                          cache=convert_cache.cacheable(spec),
+                          reconvert=reconvert)
 
 
 # A LaTeX source is read whole to look for an include, so it is held to the bound the markdown
@@ -734,13 +742,20 @@ _SAID = {"hang": "hung", "crash": "crashed", "protocol": "answered with frames i
 
 
 def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path | None,
-                   budget: int, work, accept, quarantine, retry_quarantined: bool, log):
+                   budget: int, work, accept, quarantine, retry_quarantined: bool, log,
+                   cache: bool = False, reconvert: bool = False):
     """Run `work(worker)` in a fresh worker until `conversion_quarantine.quarantine_decision`
     stops: once, and once more after a fault. `work` returns the worker's reply; for a
     `converted` or `items` reply, `accept(reply, docling_version)` runs the gates here, may raise
     ConversionRefused, and returns what this returns. Otherwise this raises the verdict. Ctrl-C,
     SIGTERM and SIGHUP meanwhile raise `worker_client.Interrupted` once the worker's group is
-    dead."""
+    dead.
+
+    With `cache`, a conversion this converter accepted before is read from the conversion cache
+    (`convert_cache`) for the first attempt and gated here as a worker's would be: a hit is that
+    attempt's `ok`, and no worker starts. One that cannot be trusted or fails its gate is
+    discarded, and a worker converts. `reconvert` skips the read. A worker's accepted conversion
+    is kept either way. A blocked file is refused before the cache is read."""
     from substrate.extract import conversion_quarantine as q
     from substrate.extract import convert_frames as frames
     from substrate.extract import worker_client
@@ -757,6 +772,7 @@ def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path |
         else:
             record = q.read(store, checksum)
     state = q.state(record, fmt=spec.token, models=models is not None, docling=docling)
+    entry = None
     outcomes: list[str] = []
     faults: list[worker_client.WorkerFault] = []
     result = None
@@ -785,6 +801,15 @@ def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path |
                         + (f"\nThe worker's last words:\n    {tail}" if tail else ""))
                 if decision.verdict != "attempt":
                     return _verdict(decision.verdict, src, spec, result)
+                if cache and store is not None and not outcomes:
+                    # Made on the first attempt the rule permits: a blocked file asks no key.
+                    entry = _entry(store, checksum, spec, models is not None, log)
+                    if entry is not None and not reconvert:
+                        hit = _cached(entry, src, accept, docling, log)
+                        if hit is not None:
+                            result = hit
+                            outcomes.append("ok")
+                            continue
                 if faults:
                     log(f"WARNING (converter): the worker converting {src.name} "
                         f"{printable(faults[-1].said)}; it was stopped, and a new worker tries "
@@ -817,12 +842,70 @@ def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path |
                         result = e
                         outcomes.append("refused")
                         continue
+                    if entry is not None and reply["type"] == "converted":
+                        _keep(entry, reply, result, src, log)
                     outcomes.append("ok")
                     continue
                 result = reply
                 outcomes.append(reply["type"])
     except KeyboardInterrupt:
         raise worker_client.Interrupted(signal.SIGINT) from None
+
+
+def _entry(store, checksum, spec, models: bool, log):
+    """This file's conversion cache entry for this ingest, or None, with a warning, where no key
+    can be made. Raises nothing: a cache that cannot be used is a conversion in a worker."""
+    from substrate import blobs
+    from substrate.extract import convert_cache
+
+    try:
+        return convert_cache.Entry(store, checksum, spec.token, models=models)
+    except Exception as e:  # noqa: BLE001 — a key not made here is no cache, never a refusal
+        why = str(e) if isinstance(e, (convert_cache.Unkeyable, blobs.BlobError)) else \
+            f"its key cannot be made here ({type(e).__name__}: {e})"
+        log(f"WARNING (convert cache): off for this ingest — {printable(why)}.")
+        return None
+
+
+def _cached(entry, src: Path, accept, docling, log):
+    """A cached conversion that passed every gate again, or None for a miss, after discarding
+    what could not be trusted."""
+    if entry.docling != docling:
+        # The key is the worker's docling; this engine is another. A worker would refuse at its
+        # hello, so the entry is not served as this engine's conversion.
+        return None
+    reply, why = entry.read()
+    if reply is None:
+        if why is not None:
+            said = "was discarded" if entry.discard() else "cannot be used"
+            log(f"WARNING (convert cache): the cached conversion of {printable(src.name)} {said}: "
+                f"{printable(why)}. A worker converts it.")
+        return None
+    try:
+        result = accept(reply, docling)
+    except ConversionRefused as e:
+        said = "was discarded" if entry.discard() else "is not used"
+        log(f"WARNING (convert cache): the cached conversion of {printable(src.name)} failed its "
+            f"gate and {said} ({printable(str(e))[:300]}). A worker converts it.")
+        return None
+    log(f"  a cached conversion of {printable(reply['at'])}, checked again; no worker started")
+    result.stats["convert_cache"] = "hit"
+    return result
+
+
+def _keep(entry, reply: dict, result, src: Path, log) -> None:
+    """Keep a worker's accepted conversion. A store that will not take it costs the next ingest a
+    worker, never this one its conversion."""
+    from substrate import blobs
+
+    try:
+        kept = entry.write(reply)
+    except Exception as e:  # noqa: BLE001 — the conversion passed its gates; never lose it here
+        why = str(e) if isinstance(e, (OSError, blobs.BlobError)) else f"{type(e).__name__}: {e}"
+        log(f"WARNING (convert cache): {printable(src.name)}'s conversion could not be kept "
+            f"({printable(why)}).")
+        kept = False
+    result.stats["convert_cache"] = "stored" if kept else "not stored"
 
 
 def _record(q, store, unusable, checksum, spec, models, docling, faults) -> str:

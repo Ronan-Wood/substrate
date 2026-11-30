@@ -22,11 +22,9 @@ document: no name, no path, no text, no stderr.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import stat
-import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -97,7 +95,9 @@ def quarantine_decision(outcomes: Sequence[str], record: str, retry_quarantined:
 # ---------------------------------------------------------------- the record
 
 def directory(store: Path) -> Path:
-    return store / "convert" / "quarantine"
+    from substrate import blobs
+
+    return blobs.convert_quarantine_dir(store)
 
 
 def _path(store: Path, checksum: str) -> Path:
@@ -105,7 +105,7 @@ def _path(store: Path, checksum: str) -> Path:
 
     if not blobs.is_checksum(checksum):
         raise ValueError(f"{checksum!r} is not a SHA-256 checksum")
-    return directory(store) / f"{checksum}.json"
+    return blobs.convert_quarantine_path(store, checksum)
 
 
 def _valid(record: object, checksum: str) -> bool:
@@ -151,29 +151,18 @@ def state(record: dict | None, *, fmt: str, models: bool, docling: str | None) -
 def write(store: Path, checksum: str, *, fmt: str, models: bool, docling: str | None,
           faults: Sequence[str]) -> Path:
     """Write the record atomically: a private temporary file in the same folder, renamed over any
-    record there. Two ingests of one file racing each leave a whole record; the last rename wins."""
+    record there, under the store's shared lock, so `forget`, which holds it alone, sees no write
+    in progress. Two ingests of one file racing each leave a whole record; the last rename wins."""
     from substrate import blobs
 
-    folder = blobs._ensure(store, "convert", "quarantine")
     final = _path(store, checksum)
     record = {"v": RECORD_VERSION, "source_sha256": checksum, "format": fmt, "models": models,
               "docling": docling, "faults": list(faults),
               "at": datetime.now(UTC).isoformat(timespec="seconds")}
     if not _valid(record, checksum):
         raise ValueError(f"not a record this engine writes: {record}")
-    fd, tmp = tempfile.mkstemp(prefix=".record-", dir=folder)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(record, f, sort_keys=True)
-            f.flush()
-            os.fchmod(f.fileno(), 0o400)
-            os.fsync(f.fileno())
-        os.replace(tmp, final)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
-    blobs._fsync_dir(folder)
+    with blobs.locked(store, exclusive=False):
+        blobs.write_private(store, final, json.dumps(record, sort_keys=True).encode("utf-8"))
     return final
 
 

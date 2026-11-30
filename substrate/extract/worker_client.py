@@ -52,8 +52,9 @@ STDERR_RING = 64 * 1024
 
 # The worker's bootstrap: put the engine's package root first on its path and run it. A constant;
 # the root is an argument, never part of the code.
-BOOT = ("import sys; sys.path.insert(0, sys.argv[1]); "
-        "from substrate.extract.worker import main; raise SystemExit(main(sys.argv[1:]))")
+# What every process started as a worker runs first: the package root, `argv[1]`, on the path.
+SET_PATH = "import sys; sys.path.insert(0, sys.argv[1]);"
+BOOT = SET_PATH + " from substrate.extract.worker import main; raise SystemExit(main(sys.argv[1:]))"
 
 _STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
@@ -178,10 +179,16 @@ def _command(cpu_seconds: int, lifeline: int) -> list[str]:
     `-B` writes no bytecode into the bundle, `-E -s` ignore the environment and the user's site,
     and `-P` keeps the working directory off the path. `lifeline` is a pipe the worker's watchdog
     reads: only the engine holds its other end, so its end of file means the engine is gone."""
+    return command(BOOT, str(cpu_seconds), str(lifeline))
+
+
+def command(code: str, *args: str) -> list[str]:
+    """`code` run by this interpreter exactly as a worker's is: its flags, then the package root
+    as `argv[1]` and `args` after it. `code` starts with `SET_PATH` to have the worker's path. The
+    conversion cache asks one for that path (`convert_cache.worker_path`)."""
     if not sys.executable:
         raise WorkerUnavailable("this interpreter does not know its own executable")
-    return [sys.executable, "-B", "-E", "-s", "-P", "-c", BOOT, str(package_root()),
-            str(cpu_seconds), str(lifeline)]
+    return [sys.executable, "-B", "-E", "-s", "-P", "-c", code, str(package_root()), *args]
 
 
 def _signal_name(number: int) -> str:
