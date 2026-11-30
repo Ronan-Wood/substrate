@@ -63,8 +63,9 @@ the source, not text added to it, and wherever no probe measures the file only t
 runs: always for AsciiDoc, email and EPUB, and for the other formats when their probe fails or
 reads no words. So anything running as you can plant text in an entry, and it is then served for
 that file's checksum to every vault that shares the store, until the file is forgotten or
-reconverted (`ingest --reconvert`) with a conversion that is kept. An entry outlives its original when the original is removed by
-`blobs gc` or was never stored; `blobs status` lists those, and only `blobs forget` removes them.
+reconverted (`ingest --reconvert`) with a conversion that passes its gates. An entry outlives its
+original when the original is removed by `blobs gc` or was never stored; `blobs status` lists
+those, and only `blobs forget` removes them.
 
 ## Supported versions
 

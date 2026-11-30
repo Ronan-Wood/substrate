@@ -778,8 +778,6 @@ def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path |
     result = None
     try:
         with worker_client.interruptible():
-            if cache and store is not None:
-                entry = _entry(store, checksum, spec, models is not None, log)
             while True:
                 decision = q.quarantine_decision(outcomes, state, retry_quarantined)
                 if decision.record == "delete" and store is not None:
@@ -803,12 +801,15 @@ def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path |
                         + (f"\nThe worker's last words:\n    {tail}" if tail else ""))
                 if decision.verdict != "attempt":
                     return _verdict(decision.verdict, src, spec, result)
-                if entry is not None and not reconvert and not outcomes:
-                    hit = _cached(entry, src, accept, docling, log)
-                    if hit is not None:
-                        result = hit
-                        outcomes.append("ok")
-                        continue
+                if cache and store is not None and not outcomes:
+                    # Made on the first attempt the rule permits: a blocked file asks no key.
+                    entry = _entry(store, checksum, spec, models is not None, log)
+                    if entry is not None and not reconvert:
+                        hit = _cached(entry, src, accept, docling, log)
+                        if hit is not None:
+                            result = hit
+                            outcomes.append("ok")
+                            continue
                 if faults:
                     log(f"WARNING (converter): the worker converting {src.name} "
                         f"{printable(faults[-1].said)}; it was stopped, and a new worker tries "
@@ -869,6 +870,10 @@ def _entry(store, checksum, spec, models: bool, log):
 def _cached(entry, src: Path, accept, docling, log):
     """A cached conversion that passed every gate again, or None for a miss, after discarding
     what could not be trusted."""
+    if entry.docling != docling:
+        # The key is the worker's docling; this engine is another. A worker would refuse at its
+        # hello, so the entry is not served as this engine's conversion.
+        return None
     reply, why = entry.read()
     if reply is None:
         if why is not None:

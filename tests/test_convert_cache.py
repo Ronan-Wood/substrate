@@ -8,6 +8,7 @@ is not about it.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import platform
@@ -38,7 +39,9 @@ from substrate.extract import conversion_quarantine as q  # noqa: E402
 from substrate.extract import convert, convert_cache, docling_arm, worker_client  # noqa: E402
 from substrate.extract.base import sha256_file  # noqa: E402
 
+# `docling-slim` is the version the scripted worker reports (`fast`), as a real key holds it.
 VERSIONS = {name: "1.0" for name in convert.EXTRA_DISTRIBUTIONS["convert"]}
+VERSIONS["docling-slim"] = "9.9"
 fast = _worker_tests.fast
 DOCLING = pytest.mark.skipif(os.environ.get("SUBSTRATE_DOCLING_TESTS") != "1",
                              reason="runs docling's readers: needs SUBSTRATE_DOCLING_TESTS=1")
@@ -220,8 +223,7 @@ def _cached_formats(d: Path) -> dict[str, Path]:
     deck.slides.add_slide(deck.slide_layouts[5]).shapes.title.text = "The meadow drains."
     deck.save(d / "a.pptx")
     files["pptx"] = d / "a.pptx"
-    assert sorted(files) == sorted(s.token for s in convert.ACCEPTED if s.arm == "docling"
-                                   and convert_cache.cacheable(s))
+    assert sorted(files) == sorted(s.token for s in convert.ACCEPTED if convert_cache.cacheable(s))
     return files
 
 
@@ -498,10 +500,12 @@ def test_two_writers_of_one_entry_leave_a_whole_one(keyed, tmp_path) -> None:
     entries = convert_cache.Entry(store, "d" * 64, "asciidoc")
     texts = ("harbour " * 5000, "meadow " * 7000)
     seen: list = []
+    kept: dict[str, list[bool]] = {t: [] for t in texts}
 
     def write(text):
         for _ in range(30):
-            entries.write({"markdown": text, "pages": 1, "status": "SUCCESS", "seconds": 0.1})
+            kept[text].append(entries.write(
+                {"markdown": text, "pages": 1, "status": "SUCCESS", "seconds": 0.1}))
 
     writers = [threading.Thread(target=write, args=(t,)) for t in texts]
     for w in writers:
@@ -514,6 +518,7 @@ def test_two_writers_of_one_entry_leave_a_whole_one(keyed, tmp_path) -> None:
     for entry, why in seen:
         assert why is None and (entry is None or entry["markdown"] in texts), why
     assert seen[-1][0]["markdown"] in texts
+    assert all(kept[t] == [True] * 30 for t in texts), kept
 
 
 def test_blobs_status_reports_the_cache(monkeypatch, fast, keyed, tmp_path) -> None:
@@ -746,9 +751,15 @@ def test_each_cached_format_reads_nothing_beside_its_source(tmp_path) -> None:
         import json, os, sys
         sys.path[:0] = [sys.argv[1]]
         opened = []
-        sys.addaudithook(lambda e, a: e == "open" and isinstance(a[0], (str, bytes))
-                         and os.fsdecode(a[0]).startswith(sys.argv[2])
-                         and opened.append(os.path.basename(os.fsdecode(a[0]))))
+
+        def audit(event, args):
+            # A relative name is resolved against the working folder at the open, as the open is.
+            if event == "open" and isinstance(args[0], (str, bytes)):
+                path = os.path.join(os.getcwd(), os.fsdecode(args[0]))
+                if os.path.realpath(path).startswith(os.path.realpath(sys.argv[2]) + os.sep):
+                    opened.append(os.path.basename(path))
+
+        sys.addaudithook(audit)
         from substrate.extract import worker
         worker.preload()
         out = {}
@@ -757,9 +768,15 @@ def test_each_cached_format_reads_nothing_beside_its_source(tmp_path) -> None:
             reply = worker.convert_document({"v": 1, "id": 1, "type": "convert", "format": fmt,
                                              "path": path})
             out[fmt] = [reply["type"], sorted(set(opened))]
+        # The control: a sibling opened by a relative name, from inside the folder, is seen.
+        opened.clear()
+        os.chdir(sys.argv[2])
+        open("other.txt").close()
+        out["control"] = sorted(set(opened))
         print(json.dumps(out))
     ''')
     got = _probe(probe, str(ROOT), str(d), json.dumps({f: str(p) for f, p in files.items()}))
+    assert got.pop("control") == ["other.txt"]
     for fmt, (kind, opened) in got.items():
         assert kind == "converted", (fmt, kind)
         if fmt == "latex":
@@ -782,6 +799,10 @@ def test_a_key_that_breaks_in_any_way_is_no_cache_and_a_warning(monkeypatch, fas
     assert "harbour" in _ingest(src, store, log).markdown
     assert len(spawned) == 1 and not (store / "convert" / "cache").exists()
     assert any("off for this ingest" in line and "KeyError" in line for line in log), log
+    # With no entry, no key is asked for; with one, whether it is stale cannot be told.
+    assert convert_cache.summary(store)["stale"] == 0
+    blobs._ensure(store, "convert", "cache", sha256_file(src))
+    (blobs.convert_cache_dir(store, sha256_file(src)) / "asciidoc.entry").write_text("x")
     assert convert_cache.summary(store)["stale"] is None
 
 
@@ -995,14 +1016,18 @@ def test_the_key_reads_the_distributions_on_the_worker_s_path(monkeypatch, tmp_p
     assert "zz-cache-probe" not in convert_cache.converter_versions()
 
 
-def test_the_worker_s_path_is_the_one_a_worker_has(tmp_path) -> None:
-    from substrate.extract import worker_client
-
-    probe = "import json, sys; print(json.dumps(sys.path))"
-    run = subprocess.run([sys.executable, "-B", "-E", "-s", "-P", "-c", probe], env={},
-                         capture_output=True, text=True, timeout=60)
-    assert convert_cache.worker_path() == (str(worker_client.package_root()),
-                                           *json.loads(run.stdout))
+def test_the_worker_s_path_is_the_one_a_real_worker_has(monkeypatch, tmp_path) -> None:
+    """A real `Worker`, started as every conversion starts one, writes the path it has once its
+    boot code has set it; that is the path the key reads distributions over."""
+    seen = tmp_path / "path.json"
+    assert worker_client.BOOT.startswith(worker_client.SET_PATH)
+    expected = convert_cache.worker_path()
+    monkeypatch.setattr(worker_client, "BOOT", worker_client.SET_PATH + " import json; "
+                        f"open({str(seen)!r}, 'w').write(json.dumps(sys.path))")
+    monkeypatch.setattr(worker_client, "HELLO_SECONDS", 5)
+    with pytest.raises(worker_client.WorkerUnavailable), worker_client.Worker(5) as w:
+        w.start()
+    assert tuple(json.loads(seen.read_text())) == expected
 
 
 def test_an_entry_of_forgotten_bytes_is_never_served(monkeypatch, fast, keyed, tmp_path) -> None:
@@ -1198,3 +1223,320 @@ def test_an_engine_module_with_no_loader_makes_no_key(monkeypatch) -> None:
     monkeypatch.setattr(convert_cache, "WORKER_MODULES", ("cache_loaderless_probe",))
     with pytest.raises(convert_cache.Unkeyable, match="no loader"):
         convert_cache.code_digest()
+
+
+# ---------------------------------------------------------------- the second review
+
+def test_forget_removes_the_derived_data_when_only_the_blob_s_folder_sync_failed(
+        monkeypatch, fast, keyed, tmp_path) -> None:
+    _fake(monkeypatch, OK)
+    checksum = _held(_source(tmp_path))
+    store = blobs.root()
+    q.write(store, checksum, fmt="asciidoc", models=False, docling="0.1", faults=["hang", "hang"])
+    real = blobs._fsync_dir
+
+    def fsync(folder):
+        if folder == blobs.blob_path(store, checksum).parent:
+            raise OSError(5, "Input/output error")
+        return real(folder)
+
+    monkeypatch.setattr(blobs, "_fsync_dir", fsync)
+    with pytest.raises(blobs.BlobError, match="Input/output error"):
+        blobs.forget(checksum, store=store)
+    assert not blobs.blob_path(store, checksum).exists()
+    assert not blobs.convert_cache_dir(store, checksum).exists()
+    assert not blobs.convert_quarantine_path(store, checksum).exists()
+
+
+def test_forget_reports_a_temporary_file_it_cannot_remove(monkeypatch, fast, keyed,
+                                                         tmp_path) -> None:
+    _fake(monkeypatch, OK)
+    checksum = _held(_source(tmp_path))
+    store = blobs.root()
+    blobs._ensure(store, "convert", "quarantine")
+    left = blobs.convert_quarantine_dir(store) / ".tmp-abcd1234"
+    left.write_text("{}")
+    real = Path.unlink
+
+    def unlink(self, *a, **kw):
+        if self == left:
+            raise PermissionError(13, "Permission denied")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(blobs.BlobError, match=r"\.tmp-abcd1234: Permission denied"):
+        blobs.forget(checksum, store=store)
+
+
+@pytest.mark.parametrize("name", ["note.md", "survey.pdf", "scan.png", "main.tex"])
+def test_reconvert_is_refused_where_the_cache_does_not_apply(monkeypatch, fast, tmp_path,
+                                                              name) -> None:
+    """Before anything is read: no copy made, no worker started, nothing written."""
+    from substrate.extract import snapshot
+
+    src = tmp_path / name
+    src.write_bytes(b"harbour meadow culvert\n")
+    monkeypatch.setattr(snapshot, "snapshot", lambda *a: pytest.fail("the source was read"))
+    _no_spawn(monkeypatch)
+    out = tmp_path / "out"
+    rc, err = _run_cli(["ingest", str(src), "--out", str(out), "--reconvert",
+                        "--doc-class", "reference-frozen"])
+    assert rc == 2 and "--reconvert applies only to the formats the conversion cache keeps" in err
+    assert "docx, pptx, xlsx, html, csv, vtt, asciidoc, email, epub" in err and not out.exists()
+
+
+def test_reconvert_with_markdown_named_by_md_is_refused(monkeypatch, fast, tmp_path) -> None:
+    src = _source(tmp_path)
+    rc, err = _run_cli(["ingest", "--md", str(src), "--out", str(tmp_path / "out"),
+                        "--reconvert"])
+    assert rc == 2 and "is read as markdown, which it does not keep" in err, err
+
+
+def test_a_hit_is_never_served_by_an_engine_of_another_docling(monkeypatch, fast, keyed,
+                                                               tmp_path) -> None:
+    """The key holds the worker's docling; an engine whose own is another would label the hit
+    with its own. A worker would refuse the mismatch at its hello, so the hit is refused too."""
+    _fake(monkeypatch, OK)
+    src, store = _source(tmp_path), tmp_path / "store"
+    _ingest(src, store)
+    monkeypatch.setattr(convert, "docling_version", lambda: "9.8")
+    monkeypatch.setattr(convert_cache.Entry, "read", lambda self: pytest.fail("served"))
+    with pytest.raises(worker_client.WorkerUnavailable, match="not the engine's 9.8"):
+        _ingest(src, store)
+    assert _entry(store, src).exists()
+
+
+def test_a_regular_file_that_replaced_a_link_is_never_discarded(monkeypatch, fast, keyed,
+                                                                tmp_path) -> None:
+    """The open met a link (ELOOP), and by the `lstat` a good entry had replaced it."""
+    _fake(monkeypatch, OK)
+    src, store = _source(tmp_path), tmp_path / "store"
+    _ingest(src, store)
+    path = _entry(store, src)
+    real = os.open
+
+    def opening(p, flags, *a, **kw):
+        if Path(p) == path:
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+        return real(p, flags, *a, **kw)
+
+    entry = convert_cache.Entry(store, sha256_file(src), "asciidoc")
+    monkeypatch.setattr(os, "open", opening)
+    assert entry.read() == (None, None)
+    monkeypatch.undo()
+    assert entry.discard() is False and path.exists()
+
+
+def test_a_store_the_lock_refuses_is_a_miss_and_the_file_converts(monkeypatch, fast, keyed,
+                                                                  tmp_path) -> None:
+    spawned = _fake(monkeypatch, OK)
+    src, store = _source(tmp_path), tmp_path / "store"
+    _ingest(src, store)
+
+    def refused(store_, *, exclusive):
+        raise blobs.StoreConfigError(f"{store_} holds files but no marker")
+
+    monkeypatch.setattr(blobs, "locked", refused)
+    conv = _ingest(src, store)
+    assert "harbour" in conv.markdown and len(spawned) == 2
+    assert conv.stats["convert_cache"] == "not stored" and _entry(store, src).exists()
+
+
+def test_an_unreadable_tombstone_state_blocks_the_entry_and_keeps_it(monkeypatch, fast, keyed,
+                                                                     tmp_path) -> None:
+    _fake(monkeypatch, OK)
+    src, store = _source(tmp_path), tmp_path / "store"
+    _ingest(src, store)
+    real = os.lstat
+
+    def lstat(path, *a, **kw):
+        if Path(path).parent.name == "tombstones":
+            raise PermissionError(13, "Permission denied")
+        return real(path, *a, **kw)
+
+    entry = convert_cache.Entry(store, sha256_file(src), "asciidoc")
+    before = _entry(store, src).read_bytes()
+    monkeypatch.setattr(os, "lstat", lstat)
+    assert entry.read() == (None, None) and entry.discard() is False
+    assert entry.write({"markdown": "tide pool", "pages": 1, "status": "SUCCESS",
+                        "seconds": 0.1}) is False
+    assert _entry(store, src).read_bytes() == before
+    # One a read would refuse is kept too, while no tombstone is known.
+    os.chmod(_entry(store, src), 0o444)
+    assert entry.read() == (None, None) and entry.discard() is False
+    monkeypatch.undo()
+    assert _entry(store, src).exists()
+
+
+def test_status_makes_no_key_where_there_is_no_entry(monkeypatch, tmp_path) -> None:
+    store = tmp_path / "store"
+    blobs._ensure(store)
+    monkeypatch.setattr(convert_cache, "converter_parts", lambda: pytest.fail("a key was made"))
+    assert convert_cache.summary(store) == {"entries": 0, "bytes": 0, "stale": 0, "orphaned": [],
+                                            "unread": []}
+
+
+def test_status_says_which_folders_it_could_not_read(monkeypatch, fast, keyed, tmp_path) -> None:
+    _fake(monkeypatch, OK)
+    src = _source(tmp_path)
+    rc, err = _run_cli(["ingest", str(src), "--out", str(tmp_path / "out")])
+    assert rc == 0, err
+    folder = blobs.convert_cache_dir(blobs.root(), sha256_file(src))
+    real = os.listdir
+
+    def listdir(path="."):
+        if Path(path) == folder:
+            raise PermissionError(13, "Permission denied")
+        return real(path)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    got = convert_cache.summary(blobs.root())
+    assert got["unread"] == [str(folder)] and got["entries"] == 0
+    rc, err = _run_cli(["blobs", "status", "--registry", str(tmp_path / "scopes.toml")])
+    assert rc == 0 and f"{folder} could not be read" in err, err
+
+
+def test_a_blocked_file_makes_no_key(monkeypatch, fast, keyed, tmp_path) -> None:
+    _fake(monkeypatch, OK)
+    src, store = _source(tmp_path), tmp_path / "store"
+    q.write(store, sha256_file(src), fmt="asciidoc", models=False, docling="9.9",
+            faults=["crash", "crash"])
+    monkeypatch.setattr(convert, "_entry", lambda *a: pytest.fail("a key was made"))
+    with pytest.raises(convert.Quarantined):
+        _ingest(src, store)
+
+
+def test_a_reconversion_is_kept_even_when_the_ingest_then_refuses(monkeypatch, fast, keyed,
+                                                                  tmp_path) -> None:
+    """The maintainer's decision: an entry is a conversion that passed its gates, committed when
+    the conversion is accepted, and an ingest refused afterwards for another reason does not
+    take it back."""
+    from substrate.markdown import ingest
+    from substrate.spine import SpineError
+
+    _fake(monkeypatch, OK)
+    src = _source(tmp_path)
+    rc, err = _run_cli(["ingest", str(src), "--out", str(tmp_path / "out")])
+    assert rc == 0, err
+    _fake(monkeypatch, "hello(); converted(request(), 'harbour meadow culvert, again'); bye()")
+
+    def refusing(*a, **kw):
+        raise SpineError("the note's spine is refused")
+
+    monkeypatch.setattr(ingest, "ingest_markdown", refusing)
+    rc, err = _run_cli(["ingest", str(src), "--out", str(tmp_path / "out"), "--reconvert"])
+    assert rc == 3 and "FATAL (spine)" in err, err
+    entry = convert_cache.Entry(blobs.root(), sha256_file(src), "asciidoc")
+    assert "again" in entry.read()[0]["markdown"]
+
+
+# ---------------------------------------------------------------- the second review's crosscheck
+
+def test_the_key_s_path_is_asked_whatever_a_test_does_to_the_worker_s_launch(monkeypatch) -> None:
+    """The worker tests replace `_command` with scripted workers; the probe must not go through
+    it, or each ingest's key would take one of their spawns."""
+    monkeypatch.setattr(convert_cache, "_WORKER_PATH", [])
+    monkeypatch.setattr(worker_client, "_command", lambda *a: pytest.fail("the probe used it"))
+    assert str(worker_client.package_root()) == convert_cache.worker_path()[0]
+
+
+def test_a_probe_that_ran_and_gave_no_path_is_asked_once(monkeypatch) -> None:
+    import subprocess as sp
+
+    monkeypatch.setattr(convert_cache, "_WORKER_PATH", [])
+    asked = []
+
+    def run(*a, **kw):
+        asked.append(kw)
+        return sp.CompletedProcess(a[0], 1, "", "boom")
+
+    monkeypatch.setattr(sp, "run", run)
+    raised = []
+    for _ in range(3):
+        with pytest.raises(convert_cache.Unkeyable) as e:
+            convert_cache.worker_path()
+        raised.append(e.value)
+    assert len(asked) == 1 and len({id(r) for r in raised}) == 3
+    # Started as a worker is: its own folder, nothing on its stdin.
+    assert asked[0]["stdin"] is sp.DEVNULL and asked[0]["cwd"] != os.getcwd()
+
+
+def test_a_probe_that_could_not_run_is_asked_again(monkeypatch) -> None:
+    """A timeout or no process is the moment's: kept, it would turn the cache off for the rest of
+    a long-running engine."""
+    import subprocess as sp
+
+    monkeypatch.setattr(convert_cache, "_WORKER_PATH", [])
+    asked = []
+    real = sp.run
+
+    def run(*a, **kw):
+        asked.append(kw)
+        if len(asked) == 1:
+            raise sp.TimeoutExpired(a[0], 60)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(sp, "run", run)
+    with pytest.raises(convert_cache.Unkeyable, match="cannot be read now"):
+        convert_cache.worker_path()
+    assert convert_cache.worker_path()[0] == str(worker_client.package_root())
+    assert len(asked) == 2
+
+
+def test_status_counts_an_entry_of_another_docling_as_stale(monkeypatch, fast, keyed,
+                                                            tmp_path) -> None:
+    _fake(monkeypatch, OK)
+    src, store = _source(tmp_path), tmp_path / "store"
+    _ingest(src, store)
+    assert convert_cache.summary(store)["stale"] == 0
+    monkeypatch.setattr(convert, "docling_version", lambda: "9.8")
+    assert convert_cache.summary(store)["stale"] == 1
+
+
+def test_status_counts_on_an_engine_with_no_docling(monkeypatch, fast, keyed, tmp_path) -> None:
+    from importlib.metadata import PackageNotFoundError
+
+    _fake(monkeypatch, OK)
+    src, store = _source(tmp_path), tmp_path / "store"
+    _ingest(src, store)
+
+    def missing():
+        raise PackageNotFoundError("docling-slim")
+
+    monkeypatch.setattr(convert, "docling_version", missing)
+    got = convert_cache.summary(store)
+    assert (got["entries"], got["stale"]) == (1, 1)
+
+
+def test_a_probe_stopped_by_a_signal_is_asked_again(monkeypatch) -> None:
+    import subprocess as sp
+
+    monkeypatch.setattr(convert_cache, "_WORKER_PATH", [])
+    asked = []
+    real = sp.run
+
+    def run(*a, **kw):
+        asked.append(kw)
+        return sp.CompletedProcess(a[0], -9, "", "") if len(asked) == 1 else real(*a, **kw)
+
+    monkeypatch.setattr(sp, "run", run)
+    with pytest.raises(convert_cache.Unkeyable, match="stopped by signal 9"):
+        convert_cache.worker_path()
+    assert convert_cache.worker_path()[0] == str(worker_client.package_root())
+
+
+def test_a_folder_a_forget_removed_meanwhile_is_not_reported_unread(monkeypatch, fast, keyed,
+                                                                    tmp_path) -> None:
+    _fake(monkeypatch, OK)
+    src, store = _source(tmp_path), tmp_path / "store"
+    _ingest(src, store)
+    folder = blobs.convert_cache_dir(store, sha256_file(src))
+    real = os.listdir
+
+    def listdir(path="."):
+        if Path(path) == folder:
+            raise FileNotFoundError(2, "No such file or directory")
+        return real(path)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    assert convert_cache.summary(store)["unread"] == []

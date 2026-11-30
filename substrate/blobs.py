@@ -471,27 +471,39 @@ def forget(checksum: str, *, store: Path | None = None) -> bool:
             with contextlib.suppress(OSError):
                 if _regular_sha256(leftover) == checksum:
                     leftover.unlink()
-        had = remove(checksum, store=store)
+        failed = []
+        try:
+            had = remove(checksum, store=store)
+        except OSError as e:
+            # The unlink may have happened and only the folder's sync failed: then the blob is gone,
+            # and what was derived from it is removed all the same, the sync reported with it.
+            if _is_blob(blob_path(store, checksum)):
+                raise
+            had = True
+            failed.append(f"{blob_path(store, checksum).parent}: {e.strerror or e}")
         # What is derived from the bytes goes after them, so it can never keep the original stored:
         # the conversion cache's markdown and the conversion quarantine's record.
-        failed = []
         derived_from = (convert_cache_dir(store, checksum), convert_quarantine_path(store, checksum))
         for derived in derived_from:
             try:
                 _remove_derived(store, derived)
             except (OSError, BlobError) as e:
-                failed.append(f"{derived}: {e.strerror if isinstance(e, OSError) else e}")
+                failed.append(f"{derived}: {_said(e)}")
         # Exclusive, so no record is mid-write: a temporary file there was left by a crash, and may
         # hold this checksum's record. Every record write takes the lock shared, as `put` does.
         try:
             _remove_leftover_temps(store, convert_quarantine_dir(store))
         except (OSError, BlobError) as e:
             failed.append(f"{convert_quarantine_dir(store)}: "
-                          f"{e.strerror if isinstance(e, OSError) else e}")
+                          f"{_said(e)}")
         if failed:
             raise BlobError(f"{checksum} is forgotten and its blob removed, but not all that was "
                             f"derived from it: {'; '.join(failed)}. Fix that and forget it again.")
         return had
+
+
+def _said(e: Exception) -> str:
+    return str(e.strerror or e) if isinstance(e, OSError) else str(e)
 
 
 _TEMP = ".tmp-"   # `write_private`'s temporary files, named without the checksum they are for
@@ -504,12 +516,19 @@ def _remove_leftover_temps(store: Path, folder: Path) -> None:
     The caller holds the exclusive lock, so none is a write in progress."""
     if not private_dirs(store, folder):
         return
+    failed = []
     for name in os.listdir(folder):
         if name.startswith(_LEFT_TEMPS):
             path = folder / name
-            with contextlib.suppress(OSError):
+            try:
                 if stat.S_ISREG(os.lstat(path).st_mode):
                     path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                failed.append(f"{name}: {e.strerror or e}")
+    if failed:
+        raise BlobError(f"could not remove {', '.join(failed)}")
 
 
 def convert_cache_root(store: Path) -> Path:

@@ -119,6 +119,16 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             print(f"FATAL (format): {e}", file=sys.stderr)
             return 2
 
+    if getattr(args, "reconvert", False):
+        from substrate.extract import convert_cache
+
+        if not convert_cache.cacheable(spec):
+            kept = ", ".join(s.token for s in convert.ACCEPTED if convert_cache.cacheable(s))
+            print(f"FATAL: --reconvert applies only to the formats the conversion cache keeps "
+                  f"({kept}). {src.name} is read as {spec.token}, which it does not keep, so the "
+                  "flag would change nothing.", file=sys.stderr)
+            return 2
+
     # The models folder is checked only for a format that uses it: a .docx needs no weights, so an
     # unplugged models drive must not stop one from importing.
     models = None
@@ -2488,6 +2498,9 @@ def cmd_blobs(args: argparse.Namespace) -> int:
                   f"{_mb(cc['bytes'])}  ·  "
                   + (f"{cc['stale']} stale" if cc["stale"] is not None else "stale unknown here")
                   + f"  ·  {len(cc['orphaned'])} whose original is not stored")
+            for where in cc["unread"]:
+                print(f"WARNING (blobs): {where} could not be read, so the conversion cache's "
+                      "counts leave it out", file=sys.stderr)
             for checksum in cc["orphaned"]:
                 print(f"  {checksum}  cached, original not stored; only `substrate blobs forget` "
                       "removes it, and that also keeps ingest from storing these bytes again")
@@ -3094,11 +3107,13 @@ def main(argv: list[str] | None = None) -> int:
                      help="convert a file again that an earlier ingest quarantined, after the "
                           "converter hung, crashed or answered garbage on it twice")
     ing.add_argument("--reconvert", action="store_true",
-                     help="convert in a worker even where the conversion cache holds this file's "
-                          "markdown, and keep the new conversion in its place. One that is refused "
-                          "keeps nothing, and the cached conversion stays as it was. One that "
-                          "faults twice quarantines the file as any ingest does; "
-                          "--retry-quarantined then reads the cached conversion again")
+                     help="for a format the conversion cache keeps, convert in a worker even where "
+                          "the cache holds this file's markdown. A conversion that passes its gates "
+                          "replaces the cached one, even if the ingest is then refused for another "
+                          "reason, such as its class. One the converter refuses keeps nothing. One "
+                          "that faults twice quarantines the file as any ingest does; "
+                          "--retry-quarantined then reads the cached conversion again, where it is "
+                          "still there and passes its gates, and starts a worker where it is not")
     ing.add_argument("--docling-models", default=None, metavar="DIR",
                      help="a folder holding docling's layout and table models. Optional: without it, "
                           "or when the folder is not there, a PDF is read from its own text layer and "

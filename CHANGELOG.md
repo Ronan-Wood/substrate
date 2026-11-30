@@ -15,11 +15,15 @@ Every release of the engine, newest first. The format follows
   - It is reused only for the same bytes, format, installed distributions, interpreter, engine
     conversion code and models folder named or not, and every gate runs on it again.
   - An entry that cannot be trusted or fails its gate is discarded, and the file converted afresh.
-  - `ingest --reconvert` converts in a worker anyway and replaces the entry. One that is refused
-    leaves the entry as it was; one that faults twice quarantines the file as any ingest does,
-    and `--retry-quarantined` then reads the entry again.
-  - `blobs status` counts the entries and the stale ones, and lists those whose original is no
-    longer stored, which only `blobs forget` removes. LaTeX, images and PDFs are not cached.
+  - `ingest --reconvert` converts in a worker anyway, for those formats only; for any other it is
+    refused (exit 2) before anything is read. A conversion that passes its gates replaces the
+    entry, even if the ingest is then refused for another reason, such as its class. One the
+    converter refuses leaves the entry as it was. One that faults twice quarantines the file as
+    any ingest does; `--retry-quarantined` then reads the entry, where it is still there and
+    passes its gates, and starts a worker where it is not.
+  - `blobs status` counts the entries and the stale ones, lists those whose original is no
+    longer stored, which only `blobs forget` removes, and names any cache folder it could not
+    read. LaTeX, images and PDFs are not cached.
 - **`blobs forget` also removes what was derived from the bytes:** their cached conversions and
   their conversion quarantine record. A forgotten file that faults the converter when it is
   ingested again gets its two attempts again, and is quarantined again; a second `forget` removes

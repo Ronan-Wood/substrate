@@ -8,8 +8,9 @@ forget` removes a checksum's entries with its blob. Written under the store's sh
 tombstone check, as `blobs.put` writes, so a `forget` holding the lock alone cannot be undone.
 
 The KEY (`parts`) is everything that decides the markdown a worker returns for those bytes: the
-checksum, the format, every installed distribution's version, the interpreter, a digest of the
-source of every engine module the worker loads (`WORKER_MODULES`), and `CACHE_VERSION`. An entry
+checksum, the format, the version of every distribution on the worker's own import path
+(`worker_path`), the interpreter, a digest of the source of every engine module the worker loads
+(`WORKER_MODULES`), whether docling's models folder was named, and `CACHE_VERSION`. An entry
 under other parts is a miss, and the next conversion replaces it. The checksum is the ingest's
 private copy's (`snapshot`), which the worker converts and the gates read, so an entry is of those
 bytes, and a hit and a miss alike read only the copy.
@@ -23,13 +24,13 @@ shares the store (SECURITY.md). Derived data: deleting one costs one conversion.
 from __future__ import annotations
 
 import errno
-import functools
 import hashlib
 import json
 import os
 import platform
 import stat
 import sys
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -62,9 +63,10 @@ class _Stale(ValueError):
 
 
 def cacheable(spec) -> bool:
-    """Whether a conversion of `spec`'s format is kept: not one read with docling's models, whose
-    weights no key names, and not one whose markdown depends on more than the file's bytes."""
-    return not spec.uses_models and spec.token not in UNCACHED
+    """Whether a conversion of `spec`'s format is kept: one docling's worker converts, not one read
+    with docling's models, whose weights no key names, and not one whose markdown depends on more
+    than the file's bytes."""
+    return spec.arm == "docling" and not spec.uses_models and spec.token not in UNCACHED
 
 
 def interpreter() -> str:
@@ -73,26 +75,65 @@ def interpreter() -> str:
     return f"{sys.implementation.name} {platform.python_version()}"
 
 
-@functools.cache
+_WORKER_PATH: list = []     # the answer `worker_path` gives, once there is one to keep
+_WORKER_PATH_LOCK = threading.Lock()
+
+
+class _Transient(Exception):
+    """A probe that failed for a reason of the moment: asked again next time, never kept."""
+
+
 def worker_path() -> tuple[str, ...]:
-    """The import path a conversion worker has: the engine's package root, then what this
-    interpreter puts on the path under the worker's `-E -s -P`, which leaves out PYTHONPATH, the
-    user's site and the working folder. Asked of the interpreter itself, once. Raises Unkeyable."""
+    """The import path a conversion worker has, asked of a process started with the worker's own
+    command (`worker_client.command`) and environment, in a temporary folder of its own with
+    nothing on its stdin. Asked once: the path, or a probe that ran and gave none, is kept as the
+    answer; a probe that could not run (a timeout, no process, a signal) is asked again next time.
+    Only `substrate ingest` converts, one file per process, so this is asked about once an ingest.
+    Raises Unkeyable."""
+    with _WORKER_PATH_LOCK:
+        if not _WORKER_PATH:
+            try:
+                _WORKER_PATH.append(_asked_path())
+            except _Transient as e:
+                raise Unkeyable(str(e)) from None
+            except Unkeyable as e:
+                _WORKER_PATH.append(str(e))
+        answer = _WORKER_PATH[0]
+    if isinstance(answer, str):
+        raise Unkeyable(answer)
+    return answer
+
+
+def _asked_path() -> tuple[str, ...]:
     import json
     import subprocess
+    import tempfile
 
     from substrate.extract import worker_client
 
     try:
-        run = subprocess.run([sys.executable, "-B", "-E", "-s", "-P", "-c",
-                              "import json, sys; print(json.dumps(sys.path))"],
-                             capture_output=True, text=True, timeout=60, env={})
+        command = worker_client.command(
+            worker_client.SET_PATH + " import json; print(json.dumps(sys.path))")
+        with tempfile.TemporaryDirectory() as tmp:
+            run = subprocess.run(command, capture_output=True, text=True, timeout=60, cwd=tmp,
+                                 stdin=subprocess.DEVNULL,
+                                 env=worker_client.environment(Path(tmp), {}))
+    except (OSError, subprocess.SubprocessError) as e:
+        raise _Transient(f"the worker's import path cannot be read now ({type(e).__name__})") \
+            from None
+    except worker_client.WorkerUnavailable as e:
+        raise Unkeyable(f"the worker's import path cannot be read: {e}") from None
+    if run.returncode < 0:
+        raise _Transient(f"the worker's import path cannot be read now (the probe was stopped by "
+                         f"signal {-run.returncode})")
+    try:
         path = json.loads(run.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        raise Unkeyable("the worker's import path cannot be read") from None
-    if run.returncode != 0 or not all(isinstance(p, str) for p in path):
+    except ValueError:
+        path = None
+    if run.returncode != 0 or not isinstance(path, list) or not all(
+            isinstance(p, str) for p in path):
         raise Unkeyable("the worker's import path cannot be read")
-    return (str(worker_client.package_root()), *path)
+    return tuple(path)
 
 
 def converter_versions() -> dict[str, str]:
@@ -156,9 +197,10 @@ def key_parts(checksum: str, fmt: str, common: dict | None = None, *,
             "models": models}
 
 
-def _forgotten(store: Path, checksum: str) -> bool:
-    """Whether the bytes were forgotten, failing closed: a tombstone folder that cannot be read
-    counts as a tombstone, so nothing about the bytes is served or written."""
+def _forgotten(store: Path, checksum: str) -> bool | None:
+    """Whether the bytes were forgotten: True, False, or None where the tombstone folder cannot be
+    read. None blocks a read and a write as True does, but removes nothing, since no tombstone is
+    known to exist."""
     from substrate import blobs
 
     try:
@@ -166,7 +208,7 @@ def _forgotten(store: Path, checksum: str) -> bool:
     except FileNotFoundError:
         return False
     except OSError:
-        return True
+        return None
     return True
 
 
@@ -231,6 +273,8 @@ def _private_file(path: Path) -> tuple[bytes, os.stat_result]:
     except OSError as e:
         if e.errno == errno.ELOOP:
             st = os.lstat(path)
+            if not stat.S_ISLNK(st.st_mode):
+                raise   # what replaced the link since is no link: a miss now, never discarded
             raise _Untrusted("it is a link", _identity(st)) from None
         raise
     try:
@@ -265,6 +309,11 @@ class Entry:
         self.path = _path(store, checksum, fmt)
         self._judged: tuple | None = None               # the file `read` found untrustworthy
 
+    @property
+    def docling(self) -> str | None:
+        """The docling the key was made with: the worker's, which a hit must be served as."""
+        return self.parts["converter"].get("docling-slim")
+
     def read(self) -> tuple[dict | None, str | None]:
         """(a reply shaped as a worker's `converted` frame, None), or (None, why it cannot be
         trusted), which the caller discards. (None, None) is a miss: none, or another key's."""
@@ -281,15 +330,20 @@ class Entry:
         try:
             # Under the shared lock, so a `forget` is wholly before this read or wholly after it.
             # Bytes that were forgotten, by an engine that kept no cache or by a `forget` that
-            # failed part way, are never served, and their entry is removed.
+            # failed part way, are never served, and their entry is removed. Where that cannot be
+            # told, the entry is neither served nor removed.
             with blobs.locked(self.store, exclusive=False):
                 forgotten = _forgotten(self.store, self.checksum)
+                if forgotten is None:
+                    return None, None
                 data, st = _private_file(self.path)
         except FileNotFoundError:
             return None, None
         except _Untrusted as e:
             self._judged = e.judged
             return None, str(e)
+        except blobs.BlobError:
+            return None, None  # a store `locked` will not open: a miss, never a reason to delete
         except OSError:
             return None, None  # EMFILE, EACCES: a miss now, not a reason to delete the entry
         self._judged = _identity(st)
@@ -345,8 +399,8 @@ class Entry:
         if len(line) >= frames.MAX_LINE or len(payload) > frames.MAX_MARKDOWN:
             return False
         with blobs.locked(self.store, exclusive=False):
-            if _forgotten(self.store, self.checksum):
-                return False
+            if _forgotten(self.store, self.checksum) is not False:
+                return False    # forgotten, or no telling: nothing about the bytes is written
             blobs.write_private(self.store, self.path, line + payload)
         return True
 
@@ -354,21 +408,44 @@ class Entry:
 def summary(store: Path) -> dict:
     """For `blobs status`: entries and their bytes; how many a read would not serve, under other
     parts than this engine would write or in no shape it trusts (`stale`, None when it cannot make
-    the parts); and the checksums whose bytes the store no longer holds (`orphaned`). Each entry is
-    judged by `Entry.read` itself. A write's temporary file left by a crash counts, as stale."""
+    the parts); the checksums whose bytes the store no longer holds (`orphaned`); and the folders
+    that could not be read (`unread`), so a count over them is not taken for the whole. Each entry
+    is judged by `Entry.read` itself. A write's temporary file left by a crash counts, as stale.
+    The key's parts are made only once there is an entry to judge."""
     from substrate import blobs
 
     entries = size = stale = 0
     orphaned: list[str] = []
-    try:
-        common = converter_parts()
-    except Exception:  # noqa: BLE001 — broken install metadata: stale is unknown, not an error
-        common = None
+    unread: list[str] = []
+    made: list = []      # the key's common parts, once an entry asks for them
+    engine: list = []    # this engine's docling, likewise
+
+    def common() -> dict | None:
+        if not made:
+            try:
+                made.append(converter_parts())
+            except Exception:  # noqa: BLE001 — broken install metadata: stale is unknown
+                made.append(None)
+        return made[0]
+
+    def docling() -> str | None:
+        if not engine:
+            from substrate.extract.convert import docling_version
+
+            try:
+                engine.append(docling_version())
+            except Exception:  # noqa: BLE001 — no docling here: no entry is servable by it
+                engine.append(None)
+        return engine[0]
+
     folder = blobs.convert_cache_root(store)
     try:
         checksums = sorted(os.listdir(folder)) if blobs.private_dirs(store, folder) else []
+    except FileNotFoundError:
+        checksums = []
     except (OSError, blobs.BlobError):
         checksums = []
+        unread.append(str(folder))
     for checksum in checksums:
         if not blobs.is_checksum(checksum):
             continue
@@ -377,7 +454,10 @@ def summary(store: Path) -> dict:
                 continue
             names = sorted(n for n in os.listdir(folder / checksum)
                            if n.endswith(".entry") or n.startswith(blobs._TEMP))
+        except FileNotFoundError:
+            continue        # removed since it was listed: a `forget` that ran meanwhile
         except (OSError, blobs.BlobError):
+            unread.append(str(folder / checksum))
             continue
         try:
             held = blobs.state(checksum, store=store) == "stored"
@@ -387,24 +467,32 @@ def summary(store: Path) -> dict:
         for name in names:
             try:
                 st = os.lstat(folder / checksum / name)
+            except FileNotFoundError:
+                continue
             except OSError:
+                unread.append(str(folder / checksum / name))
                 continue
             entries += 1
             counted += 1
             size += st.st_size
-            stale += not (name.endswith(".entry") and common is not None
-                          and _served(store, checksum, name.removesuffix(".entry"), common))
+            stale += not (name.endswith(".entry") and common() is not None
+                          and _served(store, checksum, name.removesuffix(".entry"), common(),
+                                      docling()))
         if counted and not held:
             orphaned.append(checksum)
-    return {"entries": entries, "bytes": size, "stale": None if common is None else stale,
-            "orphaned": orphaned}
+    return {"entries": entries, "bytes": size, "stale": None if made == [None] else stale,
+            "orphaned": orphaned, "unread": unread}
 
 
-def _served(store: Path, checksum: str, fmt: str, common: dict) -> bool:
-    """Whether a read would serve this entry, by either kind of ingest."""
+def _served(store: Path, checksum: str, fmt: str, common: dict, docling: str | None) -> bool:
+    """Whether an ingest would serve this entry, by either kind of ingest: read, and of the
+    docling this engine runs."""
     for models in (False, True):
         try:
-            if Entry(store, checksum, fmt, common, models=models).read()[0] is not None:
+            entry = Entry(store, checksum, fmt, common, models=models)
+            if docling is None or entry.docling != docling:
+                return False
+            if entry.read()[0] is not None:
                 return True
         except (ValueError, Unkeyable):
             return False
