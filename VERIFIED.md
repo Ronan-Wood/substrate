@@ -18,7 +18,13 @@ not modelled: [`tests/test_convert_worker.py`](tests/test_convert_worker.py) che
 the record once, asks the rule after every attempt with the outcomes so far, and writes and deletes
 the record on the decision's record action rather than its verdict
 (`test_the_driver_asks_the_rule_after_every_attempt_and_obeys_it` and the two record-action tests),
-and checks the record's reads and writes. Each model's README lists every place it is simpler than the code.
+and checks the record's reads and writes. A cached conversion reaches the rule as the first
+attempt with the outcome `ok`, so the model covers it unchanged; a blocked file is refused before
+the cache is read. The cache itself is checked by tests, not modelled, and so is `forget`'s removal
+of the file's cache entries and quarantine record:
+[`tests/test_convert_cache.py`](tests/test_convert_cache.py) checks that neither outlives `forget`,
+a write waiting on its lock included, and that a hit is gated again. Each model's README lists
+every place it is simpler than the code.
 
 ## Planned
 
