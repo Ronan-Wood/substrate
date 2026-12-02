@@ -48,8 +48,9 @@ too. One left by an ingest killed outright stays until the next ingest's sweep, 
 a folder that proves it is a copy an ingest left and touches nothing else. Once the path is
 resolved, no link in it is followed on macOS, and on Linux the opened file must be the one at that
 path where `/proc` says so. A file whose size or modification time moves while it is copied is
-refused. A LaTeX source that includes another file is refused, so nothing beside a source is read;
-figures are not read either.
+refused. The worker converts the copy, which holds the source alone, so nothing beside a source is
+read: a LaTeX source whose body includes another file is refused rather than converted with the
+include missing, and figures are not read either.
 
 A converted file's markdown is kept in the blob store's conversion cache, under the store's private
 modes and its refusal of a synced folder, and `blobs forget` removes it with the original. An entry

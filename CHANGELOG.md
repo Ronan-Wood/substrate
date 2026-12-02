@@ -306,12 +306,30 @@ Every release of the engine, newest first. The format follows
   or replaced after is converted as it was read, with a warning. The copy is kept in
   `substrate-<uid>` in the temporary folder, a folder of the engine's own; an ingest refuses
   (exit 2) one that is a link, another user's or open to others, and `TMPDIR` names another.
-- **A LaTeX source that `\input`s or `\include`s another file is refused** (exit 3), naming the
-  command and its line. Docling read included files from beside the source, outside the note's
-  checksum, and dropped a missing one without a word; the private copy holds the source alone, so
-  it would drop them all. Flatten the document into one file to ingest it. A command in a comment
-  counts too. A source over 64 MiB is refused (exit 3). Figures are not read, and
-  `\includegraphics` is not refused.
+- **A LaTeX source whose body `\input`s or `\include`s another file is refused** (exit 3).
+  Docling read included files from beside the source, outside the note's checksum, and dropped a
+  missing one without a word; the private copy holds the source alone, so it would drop them all.
+  Flatten the document into one file to ingest it.
+  - The includes are found by docling's own parser, in the conversion worker, and the refusal
+    names each one's line, the command as written and the name docling reads it as. An include
+    docling does not read where it sits (a `tabular` cell, a `\textbf` argument) is refused too,
+    since its text would be missing.
+  - An include in a comment, in `verbatim` or a code listing, or at the top of the preamble does
+    not refuse the source; one at the top of the preamble is named in a warning, since docling
+    does not read it. One in a command's argument, such as `\title` or `\AtBeginDocument`, is the
+    body's.
+  - A source whose body uses `\subfile`, `\import`, `\subimport`, `\inputfrom`, `\includefrom`,
+    `\subinputfrom`, `\subincludefrom`, `\InputIfFileExists`, `\@input` or `\@@input` is refused.
+    0.2.2 converted it with that text missing.
+  - `\bibliography`, `\addbibresource`, `\verbatiminput`, `\VerbatimInput`,
+    `\lstinputlisting`, `\inputminted` and `\includepdf` are named in a warning, and the source
+    is converted without what they would read.
+  - A docling whose include handling the worker cannot watch refuses every source with an
+    include, rather than convert it with the include dropped.
+  - A source over 64 MiB is refused (exit 3). Figures are not read, and `\includegraphics` is not
+    refused.
+  - The `convert` extra now declares `pylatexenc` (`>=2.10,<3`), which the worker imports
+    directly. It was installed already, through docling-slim's `format-latex`.
 - `ingest` refuses a folder that is a symlink, wherever it points. It used to follow the link and
   check only that the result was inside the vault, so a writable folder linked to a skipped or
   hidden folder of the same vault took a note compose would never index. It now walks the folder

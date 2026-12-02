@@ -230,9 +230,11 @@ _CONVERTED = (
     FormatSpec("asciidoc", (".adoc", ".asciidoc", ".asc"), "docling", "asciidoc", False, None,
                "AsciiDoc. No probe: its markup and its content share a token space."),
     FormatSpec("latex", (".tex", ".latex"), "docling", "latex", False, None,
-               "LaTeX source of one file: one that \\input s or \\include s another is refused. "
-               "Figures are not read. No probe, for the same reason as AsciiDoc — `\\section` is "
-               "markup, and a probe that counted it would report loss on a faithful conversion."),
+               "LaTeX source of one file: one whose body \\input s or \\include s another is "
+               "refused, and so is one whose body uses \\subfile, \\import or a command like "
+               "them. Figures, a .bib or .bbl bibliography and the preamble's includes are not "
+               "read. No probe, for the same reason as AsciiDoc — `\\section` is markup, and a "
+               "probe that counted it would report loss on a faithful conversion."),
     FormatSpec("email", (".eml",), "docling", "email", False, None,
                "RFC-822 message. No probe: Docling rewrites the headers it keeps (dates are "
                "normalised) and drops the ones it does not."),
@@ -630,13 +632,16 @@ def to_markdown(src: Path, spec: FormatSpec, *, models: Path | None = None, log=
         return conv
     need_extra(spec)
     if spec.token == "latex":
-        refuse_includes(real)
+        refuse_oversized_latex(real, size)
 
     from substrate.extract import worker_client
 
     log(f"converting: {src.name}  format={spec.token}"
         + ("  (OCR — first run loads models)" if spec.uses_models else ""))
-    budget = worker_client.convert_deadline(size)
+    # A LaTeX source is walked before docling parses it, each in its own time: the deadline takes
+    # the walk's too, so a slow walk is refused by name, not killed as a hang.
+    budget = worker_client.convert_deadline(size) + (
+        LATEX_WALK_SECONDS if spec.token == "latex" else 0)
 
     def work(worker):
         return worker.request({"type": "convert", "format": spec.token, "path": str(real)}, budget,
@@ -663,6 +668,9 @@ def to_markdown(src: Path, spec: FormatSpec, *, models: Path | None = None, log=
         # way an undeclared class is absent rather than stored as a value that reads like one.
         if probe.error:
             stats["raw_coverage_probe_error"] = probe.error
+        if spec.token == "latex":
+            for line in latex_verdict(reply["notes"], src.name):
+                log(line)
         return Conversion(markdown=md, pages=reply["pages"], extractor=f"docling {docling}",
                           stats=stats, arm=f"docling-{spec.token}", source_sha256=checksum)
 
@@ -675,59 +683,72 @@ def to_markdown(src: Path, spec: FormatSpec, *, models: Path | None = None, log=
                           reconvert=reconvert)
 
 
-# A LaTeX source is read whole to look for an include, so it is held to the bound the markdown
-# made of it is held to.
+# A LaTeX source is read whole by the worker's walk, so it is held to the bound the markdown made of
+# it is held to.
 LATEX_MAX_BYTES = MAX_MARKDOWN
-# `\input` or `\include` as a command, wherever it is: in a comment, `verbatim` or `\iffalse` too.
-# A backslash before it counts too: `\\input` is a line break and then a word, but in
-# `\verb\x\\input` the first two close a `\verb` span and the command is live. Where the command's
-# name ends is `latex_include`'s to decide.
-_LATEX_INCLUDE = re.compile(r"\\(input|include)")
+# Commands that read another file and that docling's reader does not follow. Their text would be
+# missing from the note: the first set carries the document's own text, so a source using one is
+# refused; the second carries a bibliography, a listing or inserted pages, so it is named and the
+# source converted. Maintained, not closed: a command on neither list is not seen, as before.
+LATEX_REFUSED_COMMANDS = frozenset({"subfile", "import", "subimport", "inputfrom", "includefrom",
+                                    "subinputfrom", "subincludefrom", "InputIfFileExists",
+                                    "@input", "@@input"})
+LATEX_WARNED_COMMANDS = frozenset({"bibliography", "addbibresource", "verbatiminput",
+                                   "VerbatimInput", "lstinputlisting", "inputminted",
+                                   "includepdf"})
+LATEX_UNFOLLOWED = LATEX_REFUSED_COMMANDS | LATEX_WARNED_COMMANDS
+# Seconds the worker may spend walking a source (`worker._latex_walk`): docling's own default
+# `parse_timeout`, which bounds its parse of the same text.
+LATEX_WALK_SECONDS = 30
+_LATEX_LISTED = 5
 
 
-def _latex_text(data: bytes) -> str:
-    """A LaTeX source's bytes decoded as docling's reader decodes them: UTF-8, else cp1252, else
-    latin-1 (`docling/backend/latex/utils/encoding.py`)."""
-    for encoding in ("utf-8", "cp1252"):
-        try:
-            return data.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return data.decode("latin-1")
-
-
-def latex_include(data: bytes) -> tuple[str, int] | None:
-    """The first include command in a LaTeX source's bytes, with its line, or None. A command's
-    name runs on while `str.isalpha()` holds, as pylatexenc reads one, so `\\inputé` is another
-    command. Lines end as a text-mode read ends them, at `\\n`, `\\r\\n` or `\\r`."""
-    text = _latex_text(data)
-    for m in _LATEX_INCLUDE.finditer(text):
-        if m.end() < len(text) and text[m.end()].isalpha():
-            continue
-        at = m.start()
-        return m.group(1), (1 + text.count("\n", 0, at) + text.count("\r", 0, at)
-                            - text.count("\r\n", 0, at))
-    return None
-
-
-def refuse_includes(src: Path) -> None:
-    """Refuse a LaTeX source that includes another file. Docling reads an include from the folder
-    beside the file it converts, which is the ingest's private copy, so the included text would be
-    missing without a word. Raises ConversionRefused (exit 3), and for a source over
-    `LATEX_MAX_BYTES` before reading it."""
-    size = src.stat().st_size
+def refuse_oversized_latex(src: Path, size: int) -> None:
+    """Refuse a LaTeX source over `LATEX_MAX_BYTES` before any worker reads it. Raises
+    ConversionRefused (exit 3)."""
     if size > LATEX_MAX_BYTES:
         raise ConversionRefused(
             f"latex: {printable(src.name)} is {size:,} bytes, over the {LATEX_MAX_BYTES:,} bytes "
             f"({LATEX_MAX_BYTES / 2**20:g} MiB) a LaTeX source may be.")
-    found = latex_include(src.read_bytes())
-    if found is None:
-        return
-    command, line = found
-    raise ConversionRefused(
-        f"latex: {printable(src.name)} uses \\{command} on line {line}, and a LaTeX source of "
-        "several files is not supported yet. Flatten it into one file (latexpand does this) and "
-        "ingest that. A command in a comment counts too.")
+
+
+def latex_verdict(notes: list[dict], name: str) -> list[str]:
+    """What the worker saw in a LaTeX source, decided: raises ConversionRefused (exit 3) for an
+    include in the body, wherever docling would or would not read it, and for a command on
+    `LATEX_REFUSED_COMMANDS`; returns a warning for each command on `LATEX_WARNED_COMMANDS` and
+    each include in the preamble, neither of which docling reads. A command the engine does not
+    know is refused: the worker and the engine come from one tree, so it is never expected."""
+    def at(note) -> str:
+        where = f"line {note['line']}" if note["line"] is not None else "an included file"
+        return f"{where}, {printable(note['command'])}"
+
+    includes = [n for n in notes if n["kind"] == "include"]
+    refused = [n for n in notes
+               if n["kind"] == "command" and n["macro"] not in LATEX_WARNED_COMMANDS]
+    shown = []
+    for n in includes:
+        if not n["name"]:
+            shown.append(f"{at(n)} (docling does not read an include there)")
+        else:
+            shown.append(f"{at(n)} (docling reads it as {printable(n['name'])})")
+    shown += [f"{at(n)} (docling does not read \\{printable(n['macro'])}, so that text would be "
+              "missing)" for n in refused]
+    if shown:
+        more = len(shown) - _LATEX_LISTED
+        raise ConversionRefused(
+            f"latex: {printable(name)} reads another file: {'; '.join(shown[:_LATEX_LISTED])}"
+            + (f"; and {more} more" if more > 0 else "")
+            + ". A LaTeX source of several files is not supported yet. Flatten it into one file "
+              "(latexpand does this) and ingest that.")
+    warnings = []
+    for n in notes:
+        if n["kind"] == "preamble":
+            warnings.append(f"WARNING (latex): {printable(name)} {at(n)}: an include in the "
+                            "preamble is not read; docling reads only the body.")
+        elif n["kind"] == "command":
+            warnings.append(f"WARNING (latex): {printable(name)} {at(n)}: not read; docling does "
+                            f"not read \\{printable(n['macro'])}.")
+    return warnings
 
 
 def need_extra(spec: FormatSpec) -> None:
