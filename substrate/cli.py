@@ -212,13 +212,31 @@ def _ingest_pdf(args: argparse.Namespace, pdf: Path, models: Path | None, snap) 
     from substrate.extract.pdftext_arm import PdfReadError, TextLayerExtractor
     from substrate.markdown.emit import emit, frontmatter
 
-    out = Path(args.out).expanduser()
-    out.mkdir(parents=True, exist_ok=True)
-
     pages = None
     if args.pages:
         a, b = args.pages.split("-")
         pages = (int(a), int(b))
+        # A range that starts past the last page is a usage error, not a document
+        # the class policy refuses for having no title. Check it before making
+        # --out or starting either reader.
+        import pypdfium2 as pdfium
+
+        try:
+            with pdfium.PdfDocument(str(snap.path)) as d:
+                count = len(d)
+        except pdfium.PdfiumError as e:
+            print(f"\nFATAL (read): {e}", file=sys.stderr)
+            return 2
+        if pages[0] > count:
+            print(
+                f"FATAL: --pages starts at page {pages[0]} but the PDF has {count} "
+                f"page{'s' if count != 1 else ''}",
+                file=sys.stderr,
+            )
+            return 2
+
+    out = Path(args.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
 
     t0 = time.monotonic()
     if models is not None:
