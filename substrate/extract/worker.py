@@ -1,6 +1,6 @@
 """The conversion worker: the one process docling runs in.
 
-`substrate ingest` starts one for each document it converts (`worker_client`), speaks `convert/1`
+`substrate ingest` starts one for each document it converts (`worker_client`), speaks `convert/2`
 to it over stdio (`convert_frames`), and kills its process group when it hangs, crashes or answers
 something the engine cannot trust. The engine's own process never imports docling or torch.
 
@@ -159,6 +159,13 @@ def convert_document(request: dict) -> dict:
     except ValueError as e:
         return {**reply, "type": "unsupported", "error": str(e)[:frames.MAX_SENTENCE]}
 
+    walked: list[dict] = []
+    watch = None
+    if spec.token == "latex":
+        answer, walked, watch = _latex_start(reply, request["path"])
+        if answer is not None:
+            return answer
+
     options: dict = {}
     try:
         if spec.uses_models:
@@ -176,8 +183,9 @@ def convert_document(request: dict) -> dict:
             opts.accelerator_options = cpu_accelerator()
             options = {InputFormat.IMAGE: ImageFormatOption(pipeline_options=opts)}
         t0 = time.monotonic()
-        result = DocumentConverter(allowed_formats=[fmt], format_options=options).convert(
-            request["path"])
+        with _watching(watch) if watch is not None else contextlib.nullcontext():
+            result = DocumentConverter(allowed_formats=[fmt], format_options=options).convert(
+                request["path"])
     except ImportError as e:
         # The converter, not the file: docling raises a bare ImportError for a piece of its own it
         # imports only when a pipeline first runs (`ocrmac`, `docling-parse`).
@@ -197,6 +205,11 @@ def convert_document(request: dict) -> dict:
     except Exception as e:  # noqa: BLE001 — docling's answer about this file, every time
         return {**reply, "type": "refused",
                 "reason": f"docling could not render it — {e}"[:frames.MAX_SENTENCE]}
+    notes: list[dict] = []
+    if spec.token == "latex":
+        answer, notes = _latex_finish(reply, walked, watch)
+        if answer is not None:
+            return answer
     pages = None
     try:
         n = result.document.num_pages()
@@ -204,7 +217,369 @@ def convert_document(request: dict) -> dict:
     except Exception:  # noqa: BLE001 — a page count is provenance, never a gate
         pages = None
     return {**reply, "type": "converted", "markdown": markdown, "pages": pages,
-            "status": str(result.status), "seconds": round(time.monotonic() - t0, 3)}
+            "status": str(result.status), "seconds": round(time.monotonic() - t0, 3),
+            "notes": notes}
+
+
+# ---------------------------------------------------------------- LaTeX: what docling reads
+#
+# Docling's LaTeX reader inlines `\input` and `\include` from beside the file it converts and drops
+# what it cannot find without a word, and it ignores other commands that read a file. The engine
+# decides what a source may include (`convert.latex_verdict`); this reports what is there, from
+# docling's own parser, so the engine never reads LaTeX itself. Two sources:
+#
+# - THE WALK: every include and every command on `convert.LATEX_UNFOLLOWED` in the source, found by
+#   pylatexenc with docling's `LATEX_CONTEXT_DB`, comments and docling's code environments
+#   excluded. An include at the top of the preamble is marked as such; one anywhere else, a hook's
+#   argument included, is the body's. The walk finds what docling's handler never sees (an include
+#   in a `tabular` cell or a `\textbf` argument, measured on docling 2.148.0), whose text would
+#   vanish. It is bounded as docling bounds its own parse: `convert.LATEX_WALK_SECONDS`, then a
+#   refusal.
+# - THE SEAMS: the include branch of docling's handler, watched while it converts. It names what
+#   docling read each include as, and whether it read a file for it. `MacroHandlerMixin.
+#   _extract_macro_arg` and `macros.decode_latex_content` are private names inside docling, so the
+#   first LaTeX conversion checks them and runs a canary (`_latex_unusable`); without them a source
+#   with any include is refused, never converted with it dropped.
+
+# The environments docling reads as code (`handlers/environments.py`), whose body it never parses.
+LATEX_CODE = frozenset({"verbatim", "lstlisting", "minted"})
+_MAX_INCLUDE_READS = 1_000
+_SHOWN = 120
+# Characters of a command's text that are ever looked at: what `_shown` keeps, with room for the
+# whitespace it folds. Never the whole of a command whose argument holds the rest of the source.
+_SPAN = 4 * _SHOWN
+# The answer of `_latex_unusable` once there is one: [None] when the seams report, [why] when not.
+_latex_state: list = []
+
+
+class _TooMany(Exception):
+    """More notes than a reply holds: the walk stops rather than count on."""
+
+
+class _Watch:
+    """What `_watching` saw: each include docling handled, and how many files it read for them."""
+
+    def __init__(self) -> None:
+        self.seen: list[dict] = []
+        self.reads = 0
+        self.chars = 0          # read for includes, against `convert.LATEX_MAX_BYTES`
+        self.over = False       # past either bound, or `frames.MAX_NOTES` includes
+
+
+def _shown(text: str) -> str:
+    text = " ".join(text[:_SPAN].split())
+    return text if len(text) <= _SHOWN else text[:_SHOWN - 1] + "…"
+
+
+def _refusal(reply: dict, reason: str) -> dict:
+    return {**reply, "type": "refused", "reason": reason[:frames.MAX_SENTENCE]}
+
+
+def _too_many(reply: dict) -> dict:
+    return _refusal(reply, f"it holds more includes and commands that read a file than the "
+                           f"{frames.MAX_NOTES:,} this engine reports")
+
+
+def _latex_start(reply: dict, path: str) -> tuple[dict | None, list[dict], _Watch | None]:
+    """Before docling converts: the walk, and whether the seams can watch. An answer to send
+    instead of converting, or None; the walk's notes; what to watch with, or None."""
+    try:
+        walked = _latex_walk(path)
+    except ImportError as e:
+        return {**reply, "type": "needs_extra", "error": str(e)[:frames.MAX_SENTENCE]}, [], None
+    except _TooMany:
+        return _too_many(reply), [], None
+    except Exception as e:  # noqa: BLE001 — a source that cannot be walked shows no include
+        return _refusal(reply, f"this docling cannot report includes: the source could not be "
+                               f"walked ({type(e).__name__}: {e})"), [], None
+    unusable = _latex_unusable()
+    if unusable is None:
+        return None, walked, _Watch()
+    if any(n["kind"] != "command" for n in walked):
+        return _refusal(reply, f"this docling cannot report includes ({unusable}), so a LaTeX "
+                               "source that includes another file is not converted"), [], None
+    return None, walked, None
+
+
+def _latex_finish(reply: dict, walked: list[dict], watch: _Watch | None
+                  ) -> tuple[dict | None, list[dict]]:
+    """After docling converted: an answer to send instead, or None, and the notes."""
+    from substrate.extract import convert
+
+    if watch is not None and watch.over:
+        if watch.reads >= _MAX_INCLUDE_READS:
+            return _refusal(reply, f"it includes files more than {_MAX_INCLUDE_READS:,} times, "
+                                   "which this engine does not convert"), []
+        if watch.chars > convert.LATEX_MAX_BYTES:
+            return _refusal(reply, f"its includes read more than {convert.LATEX_MAX_BYTES:,} "
+                                   "characters, which this engine does not convert"), []
+        return _too_many(reply), []
+    notes = _latex_notes(walked, watch.seen if watch is not None else [])
+    if len(notes) > frames.MAX_NOTES:
+        return _too_many(reply), []
+    return None, notes
+
+
+def _latex_text(data: bytes) -> str:
+    """A LaTeX source's bytes decoded as docling's reader decodes them: UTF-8, else cp1252, else
+    latin-1 (`docling/backend/latex/utils/encoding.py`)."""
+    for encoding in ("utf-8", "cp1252"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("latin-1")
+
+
+def _line_ends(text: str) -> list[int]:
+    """Where each line ends, as a text-mode read ends them: at `\n`, `\r\n` or `\r`."""
+    import re
+
+    return [m.end() for m in re.finditer(r"\r\n|\r|\n", text)]
+
+
+def latex_line(ends: list[int], at: int) -> int:
+    """The line `at` is on, given `_line_ends` of its text."""
+    import bisect
+
+    return bisect.bisect_right(ends, at) + 1
+
+
+def _latex_walk(path: str) -> list[dict]:
+    """The source's includes and unfollowed commands, in order. The whole walk, parse and all, is
+    bounded by `convert.LATEX_WALK_SECONDS` as docling bounds its own parse: in a thread joined
+    with a timeout. Raises ImportError where docling's LaTeX reader is not whole, _TooMany past
+    `frames.MAX_NOTES`, TimeoutError, and anything else the walk raises, which the caller answers
+    as a refusal."""
+    import threading
+
+    from docling.backend.latex.utils.latex_context import LATEX_CONTEXT_DB
+    from pylatexenc import latexwalker
+
+    from substrate.extract import convert
+
+    text = _latex_text(Path(path).read_bytes())
+    out: list = []
+
+    def walk() -> None:
+        try:
+            out.append(_walked(text, LATEX_CONTEXT_DB, latexwalker))
+        except BaseException as e:  # noqa: BLE001 — handed back to the caller's thread
+            out.append(e)
+
+    thread = threading.Thread(target=walk, daemon=True)
+    thread.start()
+    thread.join(convert.LATEX_WALK_SECONDS)
+    if not out:
+        raise TimeoutError(f"not within {convert.LATEX_WALK_SECONDS} s")
+    if isinstance(out[0], BaseException):
+        raise out[0]
+    return out[0]
+
+
+def _walked(text: str, context, lw) -> list[dict]:
+    """`_latex_walk`'s work, on its thread. Each note costs a bounded slice of `text`, never the
+    text of its whole subtree, so a deeply nested source costs no more than a flat one."""
+    from substrate.extract import convert
+
+    nodes = lw.LatexWalker(text, tolerant_parsing=True, latex_context=context).get_latex_nodes()[0]
+    ends = _line_ends(text)
+
+    def written(node, *after) -> str:
+        """The command as written, through the nodes after it that complete it, at most `_SPAN`
+        characters of it."""
+        end = max([node.pos + node.len] + [n.pos + n.len for n in after])
+        return text[node.pos:min(end, node.pos + _SPAN)]
+
+    def has_document(nodelist, depth=0) -> bool:
+        # As docling's `_find_document_env` looks, ten levels down.
+        return depth <= 10 and any(
+            isinstance(n, lw.LatexEnvironmentNode) and n.envname == "document"
+            or has_document(_children(n), depth + 1) for n in nodelist or [] if n is not None)
+
+    found: list[dict] = []
+
+    def note(kind, macro, shown, node):
+        if len(found) >= frames.MAX_NOTES:
+            raise _TooMany
+        found.append({"kind": kind, "macro": macro[:frames.MAX_SHORT], "command": _shown(shown),
+                      "line": latex_line(ends, node.pos), "name": None, "read": False})
+
+    def visit(nodelist, body: bool) -> None:
+        nodelist = [n for n in nodelist or [] if n is not None]
+        for i, node in enumerate(nodelist):
+            if isinstance(node, lw.LatexCommentNode):
+                continue
+            if isinstance(node, lw.LatexEnvironmentNode):
+                if node.envname in LATEX_CODE:
+                    continue
+                visit(_arguments(node), True)
+                visit(node.nodelist, True)
+                continue
+            if isinstance(node, lw.LatexMacroNode):
+                # What follows a command pylatexenc gave no arguments, as it is written.
+                after = [n for n in nodelist[i + 1:i + 3]
+                         if isinstance(n, (lw.LatexGroupNode, lw.LatexCharsNode))]
+                if node.macroname in ("input", "include"):
+                    note("include" if body else "preamble", node.macroname,
+                         written(node) if any(_arguments(node)) else written(node, *after), node)
+                elif node.macroname in convert.LATEX_UNFOLLOWED:
+                    # At the top of the preamble, a command docling drops costs settings, not text.
+                    kind = ("command" if body or node.macroname in convert.LATEX_WARNED_COMMANDS
+                            else "preamble")
+                    note(kind, node.macroname, written(node, *after), node)
+                elif node.macroname == "@" and i + 1 < len(nodelist) and isinstance(
+                        nodelist[i + 1], lw.LatexCharsNode):
+                    # `\@input` and `\@@input`, which pylatexenc reads as `\@` and text.
+                    chars = nodelist[i + 1].chars
+                    at = len(chars) - len(chars.lstrip("@"))
+                    if at < 2 and chars[at:].startswith("input") and not chars[at + 5:at + 6].isalpha():
+                        note("command" if body else "preamble", "@" * (at + 1) + "input",
+                             written(node, *after), node)
+                if node.macroname != "verb":
+                    visit(_arguments(node), True)
+                continue
+            visit(_children(node), True)
+
+    # Outside a `document` environment, docling reads the whole source as its body. Inside the
+    # preamble, only what is at the top is the preamble's own: one in a command's argument or a
+    # group may be expanded into the body (`\AtBeginDocument{\input{x}}`, `\title{\input{x}}`).
+    visit(nodes, not has_document(nodes))
+    return found
+
+
+def _arguments(node) -> list:
+    args = getattr(node, "nodeargd", None)
+    return list(args.argnlist or []) if args is not None and args.argnlist else []
+
+
+def _written(node) -> str:
+    """A node docling parsed, as written, at most `_SPAN` characters of it, from pylatexenc's
+    record of where it sits in its text."""
+    state = getattr(node, "parsing_state", None)
+    source = getattr(state, "s", None)
+    if isinstance(source, str) and isinstance(node.pos, int) and isinstance(node.len, int):
+        return source[node.pos:node.pos + min(node.len, _SPAN)]
+    return node.latex_verbatim()[:_SPAN]
+
+
+def _children(node) -> list:
+    return list(getattr(node, "nodelist", None) or []) + _arguments(node)
+
+
+@contextlib.contextmanager
+def _watching(watch: _Watch):
+    """Docling's include branch, watched: each include it handles, with the name it read the
+    include as and whether it read a file for it. Past `_MAX_INCLUDE_READS` reads, past
+    `convert.LATEX_MAX_BYTES` characters read, or past `frames.MAX_NOTES` includes, every further
+    include fails at once, so a source cannot expand without bound."""
+    from docling.backend.latex.handlers import macros
+
+    mixin = macros.MacroHandlerMixin
+    extract, decode = mixin._extract_macro_arg, macros.decode_latex_content
+
+    def named(self, node):
+        value = extract(self, node)
+        if getattr(node, "macroname", None) in ("input", "include"):
+            if len(watch.seen) >= frames.MAX_NOTES:
+                watch.over = True
+            else:
+                watch.seen.append({"macro": node.macroname, "command": _written(node),
+                                   "name": value, "read": False})
+        return value
+
+    def read(path):
+        from substrate.extract import convert
+
+        if (watch.over or watch.reads >= _MAX_INCLUDE_READS
+                or watch.chars > convert.LATEX_MAX_BYTES):
+            watch.over = True
+            raise RuntimeError("too many includes")
+        content = decode(path)
+        if watch.seen and isinstance(content, str) and Path(path).is_file():
+            watch.reads += 1
+            watch.chars += len(content)
+            watch.seen[-1]["read"] = True
+        return content
+
+    mixin._extract_macro_arg, macros.decode_latex_content = named, read
+    try:
+        yield
+    finally:
+        mixin._extract_macro_arg, macros.decode_latex_content = extract, decode
+
+
+def _latex_notes(walked: list[dict], seen: list[dict]) -> list[dict]:
+    """The walk's notes, each include given the name docling read it as when docling handled it
+    (matched by its text, in order), then every include docling handled that the walk did not see
+    (one in another file, or one docling's own preprocessing made)."""
+    import collections
+
+    notes = [dict(n) for n in walked]
+    pending: dict[str, collections.deque] = {}
+    # The body's first, in order, then the preamble's: docling reads the body, so one of each with
+    # the same text is the body's to match.
+    for n in sorted(notes, key=lambda n: n["kind"] == "preamble"):
+        if n["macro"] in ("input", "include"):
+            pending.setdefault(n["command"], collections.deque()).append(n)
+    for record in seen:
+        shown, name = _shown(str(record["command"])), _shown(str(record["name"] or ""))
+        queue = pending.get(shown)
+        if queue:
+            # Docling reads some of the preamble too (`\title`'s argument, measured): an include
+            # it handled there is one whose text reaches the note, so it is the body's.
+            queue.popleft().update(kind="include", name=name, read=record["read"])
+        else:
+            notes.append({"kind": "include", "macro": record["macro"], "command": shown,
+                          "line": None, "name": name, "read": record["read"]})
+    return notes
+
+
+def _latex_unusable() -> str | None:
+    """None when docling's seams report includes in this worker, or why they do not. Checked once,
+    at the first LaTeX conversion: each name with the shape `_watching` wraps, then a canary of two
+    files whose one include must be reported as read and reach the markdown."""
+    if not _latex_state:
+        _latex_state.append(_latex_canary())
+    return _latex_state[0]
+
+
+def _latex_canary() -> str | None:
+    import inspect
+    import tempfile
+
+    try:
+        from docling.backend.latex.handlers import macros
+        from docling.backend.latex.utils.latex_context import LATEX_CONTEXT_DB  # noqa: F401
+        from docling.datamodel.base_models import InputFormat
+        from docling.document_converter import DocumentConverter
+    except Exception as e:  # noqa: BLE001 — a reader that will not import cannot report
+        return f"its LaTeX reader does not import ({type(e).__name__}: {e})"
+    extract = getattr(getattr(macros, "MacroHandlerMixin", None), "_extract_macro_arg", None)
+    decode = getattr(macros, "decode_latex_content", None)
+    try:
+        if not callable(extract) or list(inspect.signature(extract).parameters) != ["self", "node"]:
+            return "its include handler is not the one this engine watches"
+        if not callable(decode) or len(inspect.signature(decode).parameters) != 1:
+            return "its include reader is not the one this engine watches"
+    except (TypeError, ValueError):
+        return "its include handler cannot be inspected"
+    watch = _Watch()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "canary.tex"
+            root.write_text("\\documentclass{article}\\begin{document}Canary words.\n"
+                            "\\input{canary-part}\n\\end{document}\n", encoding="utf-8")
+            (Path(tmp) / "canary-part.tex").write_text("Canarymarker words.\n", encoding="utf-8")
+            with _watching(watch):
+                result = DocumentConverter(allowed_formats=[InputFormat.LATEX]).convert(root)
+            markdown = result.document.export_to_markdown()
+    except Exception as e:  # noqa: BLE001 — a canary that fails is a docling that cannot report
+        return f"its canary failed ({type(e).__name__})"
+    if [(r["name"], r["read"]) for r in watch.seen] != [("canary-part", True)] or \
+            "Canarymarker" not in markdown:
+        return "it did not report the canary's include"
+    return None
 
 
 def _content_layers():
@@ -316,7 +691,8 @@ def wire(frame: dict) -> bytes:
     try:
         if frame["type"] == "converted":
             return frames.encode_converted(frame["id"], frame["markdown"], pages=frame["pages"],
-                                           status=frame["status"], seconds=frame["seconds"])
+                                           status=frame["status"], seconds=frame["seconds"],
+                                           notes=frame["notes"])
         if frame["type"] == "items":
             return frames.encode_items(frame["id"], frame["items"])
         data = frames.encode(frame)

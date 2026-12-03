@@ -78,8 +78,8 @@ def test_every_extension_is_listed_once_in_every_state(monkeypatch, extras, appl
 
 def test_the_bundle_lists_what_it_listed_before_the_extras(monkeypatch) -> None:
     """Both extras and Apple's recognizer, as Scripta ships the engine: byte for byte the listing
-    `0c1686c` printed, which knew nothing of extras, but for the LaTeX row, which now says that one
-    including another file is refused."""
+    `0c1686c` printed, which knew nothing of extras, but for the LaTeX row, which now says what a
+    source may include and what is not read."""
     expected = (ROOT / "tests" / "data" / "formats-bundle.txt").read_text("utf-8")
     assert _listing(monkeypatch, BOTH, True) == expected
 

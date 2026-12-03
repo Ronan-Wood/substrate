@@ -48,8 +48,19 @@ too. One left by an ingest killed outright stays until the next ingest's sweep, 
 a folder that proves it is a copy an ingest left and touches nothing else. Once the path is
 resolved, no link in it is followed on macOS, and on Linux the opened file must be the one at that
 path where `/proc` says so. A file whose size or modification time moves while it is copied is
-refused. A LaTeX source that includes another file is refused, so nothing beside a source is read;
-figures are not read either.
+refused. The worker converts the copy, which holds the source alone, so nothing beside a source is
+read, and figures are not read either.
+
+A LaTeX source whose body includes another file is refused rather than converted with the include
+missing, for every include docling's parser finds, in the worker, as `\input`, `\include` or a
+command on the engine's refused list (`LATEX_REFUSED_COMMANDS` in
+[`substrate/extract/convert.py`](substrate/extract/convert.py): `\subfile`, `\import` and the like).
+A command it warns on instead (`\bibliography`, `\lstinputlisting`, `\verbatiminput`, `\includepdf`
+and the rest of `LATEX_WARNED_COMMANDS`) is converted without what it would read, named in a warning
+and recorded under `latex_not_read` in `run.json`. That parser does not run TeX: an include it
+cannot see, such as one built with `\csname`, is converted with its text missing, as the `csname`
+case in [`tests/test_latex_includes.py`](tests/test_latex_includes.py) pins. These are limits on
+what the refusal covers, not on what is read, which is the copy alone either way.
 
 A converted file's markdown is kept in the blob store's conversion cache, under the store's private
 modes and its refusal of a synced folder, and `blobs forget` removes it with the original. An entry

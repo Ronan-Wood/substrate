@@ -1,6 +1,6 @@
 """An ingest reads its source once, into a private copy, and the checksum, the conversion, the probe
-and the stored original are all of that copy, whatever happens to the file meanwhile. A LaTeX
-source that includes another file is refused, since the copy holds the source alone.
+and the stored original are all of that copy, whatever happens to the file meanwhile. What a LaTeX
+source includes is `test_latex_includes`'s.
 
 The workers are `test_convert_worker`'s scripted ones, so nothing here needs docling, except the
 tests that run docling's own LaTeX reader, where docling is installed and opted in.
@@ -878,7 +878,7 @@ def test_a_temporary_folder_the_engine_cannot_use_names_tmpdir(monkeypatch, fast
     assert "Permission denied. TMPDIR names another folder." in err and "Traceback" not in err, err
 
 
-# ---------------------------------------------------------------- LaTeX: one file only
+# ---------------------------------------------------------------- LaTeX: the copy holds the source alone
 
 def _latex(folder: Path, body: str, files: dict[str, str] | None = None) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
@@ -891,68 +891,6 @@ def _latex(folder: Path, body: str, files: dict[str, str] | None = None) -> Path
     return src
 
 
-@pytest.mark.parametrize(("body", "command", "line"), [
-    ("\\input{chapter}", "\\input", 2),
-    ("\\include{chapter}", "\\include", 2),
-    ("% \\input{old}", "\\input", 2),
-    ("Words.\n\n\\input chapter", "\\input", 4),
-])
-def test_a_latex_source_that_includes_another_file_is_refused(monkeypatch, fast, tmp_path, body,
-                                                              command, line) -> None:
-    src = _latex(tmp_path / "p", body, {"chapter.tex": "Chapter words.", "old.tex": "Old."})
-    _no_spawn(monkeypatch)
-    rc, err = _run_cli(["ingest", str(src), "--out", str(tmp_path / "out")])
-    assert rc == 3, err
-    assert (f"FATAL (conversion): latex: paper.tex uses {command} on line {line}, and a LaTeX "
-            "source of several files is not supported yet. Flatten it into one file") in err, err
-
-
-@pytest.mark.parametrize(("data", "line"), [
-    (b"a\n\\input{x}", 2), (b"a\r\n\\input{x}", 2), (b"a\r\\input{x}", 2),
-    (b"a\r\n\r\nb\r\\input{x}", 4),
-])
-def test_the_refusal_counts_lines_as_docling_does(tmp_path, data, line) -> None:
-    src = tmp_path / "paper.tex"
-    src.write_bytes(data)
-    with pytest.raises(convert.ConversionRefused, match=f"on line {line},"):
-        convert.refuse_includes(src)
-
-
-@pytest.mark.parametrize(("data", "refused"), [
-    (b"a\\\\input b", True), (b"\\\\\\\\include b", True), (b"a\\\\\\input{x}", True),
-    (b"\\verb\\x\\\\input{t1}", True),
-    (b"\\inputx", False), (b"\\input@path", True),
-    ("\\input\u00e9{x}".encode(), False), ("\\input\u00e9{x}".encode("cp1252"), False),
-    ("\\include\u03b1 x".encode(), False), ("\\input\u00b2{x}".encode(), True),
-    ("\\inputx \\input{y}".encode(), True),
-])
-def test_a_command_s_name_ends_where_pylatexenc_ends_it(data, refused) -> None:
-    """A command's name runs on through every letter, `\\inputé` being another command. One after
-    a backslash counts too: `\\\\input` is a line break and a word, but after `\\verb\\x\\` the
-    command is live."""
-    assert (convert.latex_include(data) is not None) is refused
-
-
-@pytest.mark.parametrize("command", ["\\input\u00e9", "\\include\u03b1"])
-def test_a_source_defining_a_command_that_starts_as_an_include_is_converted(monkeypatch, fast,
-                                                                           tmp_path,
-                                                                           command) -> None:
-    src = _latex(tmp_path / "p", f"\\newcommand{{{command}}}{{Culvert}}{command} words.")
-    _fake(monkeypatch, ECHO)
-    rc, err = _run_cli(["ingest", str(src), "--out", str(tmp_path / "out")])
-    assert rc == 0, err
-
-
-def test_a_latex_source_over_the_bound_is_refused_unread(monkeypatch, fast, tmp_path) -> None:
-    src = _latex(tmp_path / "p", "Words.")
-    size = src.stat().st_size
-    monkeypatch.setattr(convert, "LATEX_MAX_BYTES", size - 1)
-    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail(f"{self} was read"))
-    with pytest.raises(convert.ConversionRefused,
-                       match=f"is {size:,} bytes, over the {size - 1:,} bytes"):
-        convert.refuse_includes(src)
-
-
 def test_a_latex_source_with_only_figures_is_converted(monkeypatch, fast, tmp_path) -> None:
     src = _latex(tmp_path / "p", "\\includegraphics{figure.png}\\inputencoding{utf8}",
                  {"figure.png": "x"})
@@ -962,120 +900,6 @@ def test_a_latex_source_with_only_figures_is_converted(monkeypatch, fast, tmp_pa
     assert rc == 0, err
     assert json.loads((out / "run.json").read_text())["source_sha256"] == _sha(src.read_bytes())
 
-
-def test_converting_a_latex_source_that_includes_is_refused_whoever_calls(fast, tmp_path) -> None:
-    src = _latex(tmp_path / "p", "\\input{chapter}", {"chapter.tex": "Chapter words."})
-    with pytest.raises(convert.ConversionRefused, match="uses \\\\input on line 2"):
-        convert.to_markdown(src, convert.spec_for(src), log=lambda *_: None,
-                            checksum=_sha(src.read_bytes()))
-
-
-# ---------------------------------------------------------------- against docling's own reader
-
-_DOCLING_READ = textwrap.dedent('''
-    import json, os, sys
-    sys.path[:0] = [sys.argv[1]]
-    from substrate.extract import worker
-    worker.preload()
-    out = {}
-    for case, path in json.loads(sys.argv[2]).items():
-        reply = worker.convert_document({"v": 1, "id": 1, "type": "convert", "format": "latex",
-                                         "path": path})
-        out[case] = reply.get("markdown", "") if reply["type"] == "converted" else None
-    print(json.dumps(out))
-''')
-
-# Every file docling could be asked to include, each holding its own marker word.
-_TARGETS = ["t1.tex", "t2.tex", "t3.tex", "t1.txt", "sub/t1.tex", "sub/t2.tex", "real.tex",
-            "caf\u00e9.tex", "t.tex", "@.tex", "\uff20.tex", "ch~one.tex", "ch&one.tex",
-            "ch--one.tex", "ch\u00a0one.tex", "ch\u2013one.tex"]
-
-# Include forms, and whether the engine refuses each. Docling reads a form's targets from the
-# source's own folder, as it did before the private copy; every form whose targets reach its
-# markdown must be refused, since the copy would not hold them.
-_FORMS = {
-    "input": ("\\input{t1}", True),
-    "include": ("\\include{t1}", True),
-    "suffix": ("\\input{t1.tex}", True),
-    "other-suffix": ("\\input{t1.txt}", True),
-    "spaced": ("\\input {t1}", True),
-    "padded": ("\\input{ t1 }", True),
-    "subfolder": ("\\input{sub/t1}", True),
-    "nested": ("\\input{t2}", True),
-    "several": ("\\input{t1}\\input{t2}\\include{t3}", True),
-    "symlink": ("\\input{linked}", True),
-    "cp1252-name": ("\\input{caf\u00e9}", True),
-    "bare": ("\\input t1", True),
-    "macro-name": ("\\newcommand{\\chap}{t1}\\input{\\chap}", True),
-    "let": ("\\let\\inc\\input \\inc{t1}", True),
-    "newline": ("\\input\n{t1}", True),
-    "percent-newline": ("\\input%\n{t1}", True),
-    "space-newline-space": ("\\include \n {t1}", True),
-    "comment-in-group": ("\\input{%\nt1}", True),
-    "crlf": ("\\input\r\n{t1}", True),
-    "cr-only": ("a % b\r\\input{t1}", True),
-    "input-at-path": ("\\makeatletter\\def\\input@path{{sub/}}\\makeatother", True),
-    "input-fullwidth-at": ("\\input\uff20path", True),
-    "tilde": ("\\input{ch~one}", True),
-    "ampersand": ("\\input{ch&one}", True),
-    "dashes": ("\\input{ch--one}", True),
-    "escaped-percent": ("\\% \\input{t1}", True),
-    "commented": ("% \\input{t1}", True),
-    "verbatim": ("\\begin{verbatim}\\input{t1}\\end{verbatim}", True),
-    "iffalse": ("\\iffalse \\input{t1} \\fi", True),
-    "line-break-then-command": ("a\\\\\\input{t1}", True),
-    "includeonly": ("\\includeonly{t1}", False),
-    "line-break-then-word": ("a\\\\input{t1}", True),
-    "verb-backslash-delimiter": ("\\verb\\x\\\\input{t1}", True),
-    "letter-after-input": ("\\input\u00e9{t1}", False),
-    "greek-letter-after-include": ("\\include\u03b1{t1}", False),
-    "superscript-after-input": ("\\input\u00b2{t1}", True),
-    "figure": ("\\includegraphics{t1}", False),
-    "inputencoding": ("\\inputencoding{utf8}", False),
-    "csname": ("\\csname input\\endcsname{t1}", False),
-    "at-input": ("\\@input{t1}", False),
-}
-
-
-def _marker(case: str, n: int) -> str:
-    return "MK" + "".join(c for c in case if c.isalnum()) + f"N{n}"
-
-
-def _form(folder: Path, case: str, line: str) -> Path:
-    for n, name in enumerate(_TARGETS):
-        (folder / name).parent.mkdir(parents=True, exist_ok=True)
-        (folder / name).write_text(f"{_marker(case, n)} words.")
-    (folder / "t2.tex").write_text(f"{_marker(case, 1)} words. \\input{{sub/t2}}")
-    (folder / "linked.tex").symlink_to(folder / "real.tex")
-    newline = {"crlf": "\r\n", "cr-only": "\r"}.get(case, "\n")
-    body = newline.join(["\\documentclass{article}\\begin{document}Harbour words.", line,
-                         "\\end{document}", ""])
-    src = folder / "paper.tex"
-    src.write_bytes(body.encode("cp1252" if case == "cp1252-name" else "utf-8"))
-    return src
-
-
-@pytest.mark.skipif(not DOCLING, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
-def test_every_include_docling_s_latex_reader_follows_is_refused(tmp_path) -> None:
-    """Runs docling's reader over every form on the locked docling, so an upgrade that teaches the
-    reader a new form fails here before it is released."""
-    sources = {case: _form(tmp_path / case, case, line) for case, (line, _) in _FORMS.items()}
-    run = subprocess.run([sys.executable, "-B", "-E", "-s", "-P", "-c", _DOCLING_READ, str(ROOT),
-                          json.dumps({c: str(p) for c, p in sources.items()})],
-                         capture_output=True, text=True, timeout=600,
-                         env={"PATH": os.environ.get("PATH", ""), "HF_HUB_OFFLINE": "1"})
-    assert run.returncode == 0, run.stderr[-2000:]
-    markdown = json.loads(run.stdout.strip().splitlines()[-1])
-    followed = {}
-    for case, src in sources.items():
-        md = markdown[case]
-        assert md is not None and "Harbour words" in md, (case, md)
-        followed[case] = [name for n, name in enumerate(_TARGETS) if _marker(case, n) in md]
-        refused = convert.latex_include(src.read_bytes()) is not None
-        assert refused == _FORMS[case][1], (case, refused)
-        assert refused or not followed[case], (case, followed[case])
-    # The forms docling is known to follow, so the test is of a reader that reads includes.
-    assert {"input", "newline", "crlf", "nested", "bare"} <= {c for c, f in followed.items() if f}
 
 
 @pytest.mark.skipif(not DOCLING, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
