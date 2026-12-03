@@ -310,20 +310,23 @@ Every release of the engine, newest first. The format follows
   Docling read included files from beside the source, outside the note's checksum, and dropped a
   missing one without a word; the private copy holds the source alone, so it would drop them all.
   Flatten the document into one file to ingest it.
-  - The includes are found by docling's own parser, in the conversion worker, and the refusal
-    names each one's line, the command as written and the name docling reads it as. An include
-    docling does not read where it sits (a `tabular` cell, a `\textbf` argument) is refused too,
-    since its text would be missing.
-  - An include in a comment, in `verbatim` or a code listing, or at the top of the preamble does
-    not refuse the source; one at the top of the preamble is named in a warning, since docling
-    does not read it. One in a command's argument, such as `\title` or `\AtBeginDocument`, is the
+  - The includes are found by docling's own parser, in the conversion worker. The refusal names
+    the first five, each with its line, the command as written, the name docling gives it and
+    whether docling read a file for it, and counts the rest. An include docling does not read where
+    it sits (a `tabular` cell, a `\textbf` argument) is refused too, since its text would be
+    missing. A source whose body is only includes is refused by name, not as empty.
+  - An include in a comment, in a `verbatim`, `lstlisting` or `minted` environment, or at the top
+    of the preamble does not refuse the source; one in `Verbatim` or `verbatim*`, which docling
+    reads as LaTeX, does. One at the top of the preamble is named in a warning, since docling does
+    not read it. One in a command's argument, such as `\title` or `\AtBeginDocument`, is the
     body's.
   - A source whose body uses `\subfile`, `\import`, `\subimport`, `\inputfrom`, `\includefrom`,
     `\subinputfrom`, `\subincludefrom`, `\InputIfFileExists`, `\@input` or `\@@input` is refused.
     0.2.2 converted it with that text missing.
   - `\bibliography`, `\addbibresource`, `\verbatiminput`, `\VerbatimInput`,
     `\lstinputlisting`, `\inputminted` and `\includepdf` are named in a warning, and the source
-    is converted without what they would read.
+    is converted without what they would read. `run.json` lists them, with any include at the top of
+    the preamble, under `latex_not_read`.
   - A docling whose include handling the worker cannot watch refuses every source with an
     include, rather than convert it with the include dropped.
   - A source over 64 MiB is refused (exit 3). Figures are not read, and `\includegraphics` is not

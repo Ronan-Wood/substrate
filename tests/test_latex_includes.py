@@ -127,12 +127,21 @@ def test_a_worker_whose_notes_disagree_with_its_header_is_a_protocol_fault(monke
 
 def test_an_include_in_the_body_is_refused_naming_its_line_command_and_docling_s_name() -> None:
     with pytest.raises(convert.ConversionRefused) as e:
-        convert.latex_verdict([_note(name="chapter.v2", command="\\input{chapter.v2}")],
+        convert.latex_verdict([_note(name="chapter.v2", command="\\input{chapter.v2}", read=True)],
                               "paper.tex")
     assert str(e.value) == (
         "latex: paper.tex reads another file: line 3, \\input{chapter.v2} (docling reads it as "
         "chapter.v2). A LaTeX source of several files is not supported yet. Flatten it into one "
         "file (latexpand does this) and ingest that.")
+
+
+def test_an_include_docling_names_and_does_not_read_is_refused_as_such() -> None:
+    """Docling resolved the name and read no file for it (missing, outside the folder, a cycle):
+    the refusal is the same, and says no read took place."""
+    with pytest.raises(convert.ConversionRefused,
+                       match=r"line 3, \\input\{chapter\} \(docling names it chapter and reads "
+                             r"nothing\)"):
+        convert.latex_verdict([_note(read=False)], "paper.tex")
 
 
 @pytest.mark.parametrize("name", [None, ""])
@@ -169,8 +178,8 @@ def test_a_command_on_the_warn_list_is_named_and_the_source_converted(macro) -> 
 
 def test_an_include_in_the_preamble_is_named_and_the_source_converted() -> None:
     assert convert.latex_verdict([_note(kind="preamble", line=2, name=None)], "paper.tex") == [
-        "WARNING (latex): paper.tex line 2, \\input{chapter}: an include in the preamble is not "
-        "read; docling reads only the body."]
+        "WARNING (latex): paper.tex line 2, \\input{chapter}: an include at the top of the "
+        "preamble is not read; docling reads only the body."]
 
 
 def test_a_refusal_names_five_and_counts_the_rest() -> None:
@@ -219,6 +228,54 @@ def test_an_ingest_of_a_source_with_a_warned_command_converts_and_says_so(monkey
     assert ("WARNING (latex): paper.tex line 5, \\bibliography{refs}: not read; docling does not "
             "read \\bibliography.") in said
     assert json.loads((out / "run.json").read_text())["source_sha256"] == sha256_file(src)
+
+
+def test_a_root_that_only_includes_is_refused_naming_its_includes(monkeypatch, fast,
+                                                                  tmp_path) -> None:
+    """The common multi-file source: in the private copy it converts to no words, and the refusal
+    it is owed names its includes and says to flatten it, not that the output was empty."""
+    src = _latex(tmp_path / "p", "\\input{intro}\n\\input{method}")
+    notes = [_note(command="\\input{intro}", line=5, name="intro"),
+             _note(command="\\input{method}", line=6, name="method")]
+    _fake(monkeypatch, f"hello(); r = request(); converted(r, '', {notes!r}); bye()")
+    rc, _, err = _ingest(["ingest", str(src), "--out", str(tmp_path / "out")])
+    assert rc == 3, err
+    assert ("latex: paper.tex reads another file: line 5, \\input{intro} (docling names it intro "
+            "and reads nothing); line 6, \\input{method}") in err, err
+    assert "Flatten it into one file" in err and "no word in them" not in err, err
+
+
+def test_what_a_conversion_leaves_out_is_recorded_in_run_json(monkeypatch, fast,
+                                                             tmp_path) -> None:
+    """The warning is said once; the record keeps it, as `raw_coverage_missing` keeps lost words."""
+    src = _latex(tmp_path / "p", "\\bibliography{refs}", preamble="\\input{macros}")
+    notes = [_note(kind="preamble", command="\\input{macros}", line=2, name=None),
+             _note(kind="command", macro="bibliography", command="\\bibliography{refs}", line=5,
+                   name=None)]
+    _fake(monkeypatch, f"hello(); r = request(); converted(r, 'Harbour words.', {notes!r}); bye()")
+    out = tmp_path / "out"
+    rc, _, err = _ingest(["ingest", str(src), "--out", str(out)])
+    assert rc == 0, err
+    assert json.loads((out / "run.json").read_text())["extract"]["latex_not_read"] == [
+        {"line": 2, "command": "\\input{macros}", "macro": "input"},
+        {"line": 5, "command": "\\bibliography{refs}", "macro": "bibliography"}]
+    plain = _latex(tmp_path / "q", "Words.")
+    _fake(monkeypatch, "hello(); r = request(); converted(r, 'Harbour words.', []); bye()")
+    rc, _, err = _ingest(["ingest", str(plain), "--out", str(tmp_path / "out2")])
+    assert rc == 0, err
+    assert json.loads((tmp_path / "out2" / "run.json").read_text())["extract"][
+        "latex_not_read"] == []
+
+
+def test_a_warning_is_said_only_for_a_conversion_the_gates_pass(monkeypatch, fast,
+                                                               tmp_path) -> None:
+    src = _latex(tmp_path / "p", "\\bibliography{refs}")
+    note = _note(kind="command", macro="bibliography", command="\\bibliography{refs}", line=5,
+                 name=None)
+    _fake(monkeypatch, f"hello(); r = request(); converted(r, '', [{note!r}]); bye()")
+    rc, said, err = _ingest(["ingest", str(src), "--out", str(tmp_path / "out")])
+    assert rc == 3 and "no word in them" in err, err
+    assert "WARNING (latex)" not in said, said
 
 
 def test_a_worker_that_cannot_report_includes_is_a_refusal(monkeypatch, fast, tmp_path) -> None:
@@ -678,10 +735,26 @@ def test_includes_docling_reports_beyond_what_a_reply_holds_are_a_refusal(tmp_pa
 
 
 @NEEDS_DOCLING
+def test_a_root_of_only_includes_is_refused_by_name_through_a_real_worker(tmp_path) -> None:
+    """In the private copy docling finds none of the chapters, so the markdown has no words; the
+    refusal still names the includes."""
+    src = tmp_path / "p" / "paper.tex"
+    src.parent.mkdir()
+    src.write_text("\\documentclass{article}\n\\begin{document}\n\\input{intro}\n"
+                   "\\input{method}\n\\end{document}\n")
+    with pytest.raises(convert.ConversionRefused) as e:
+        convert.to_markdown(src, convert.spec_for(src), log=lambda *_: None,
+                            checksum=sha256_file(src))
+    assert ("reads another file: line 3, \\input{intro} (docling names it intro and reads "
+            "nothing); line 4, \\input{method}") in str(e.value), str(e.value)
+
+
+@NEEDS_DOCLING
 def test_converting_a_latex_source_that_includes_is_refused_whoever_calls(tmp_path) -> None:
     """`to_markdown` itself, through a real worker: the refusal is the engine's, not the CLI's."""
     src = _latex(tmp_path / "p", "\\input{chapter}")
     with pytest.raises(convert.ConversionRefused,
-                       match=r"line 5, \\input\{chapter\} \(docling reads it as chapter\)"):
+                       match=r"line 5, \\input\{chapter\} \(docling names it chapter and "
+                             r"reads nothing\)"):
         convert.to_markdown(src, convert.spec_for(src), log=lambda *_: None,
                             checksum=sha256_file(src))

@@ -232,9 +232,11 @@ _CONVERTED = (
     FormatSpec("latex", (".tex", ".latex"), "docling", "latex", False, None,
                "LaTeX source of one file: one whose body \\input s or \\include s another is "
                "refused, and so is one whose body uses \\subfile, \\import or a command like "
-               "them. Figures, a .bib or .bbl bibliography and the preamble's includes are not "
-               "read. No probe, for the same reason as AsciiDoc — `\\section` is markup, and a "
-               "probe that counted it would report loss on a faithful conversion."),
+               "them. Figures, a .bib or .bbl bibliography and an include at the top of the "
+               "preamble are not read; one in a preamble command's argument, such as \\title, is "
+               "refused, as the body's are. No probe, for the same reason as AsciiDoc — "
+               "`\\section` is markup, and a probe that counted it would report loss on a faithful "
+               "conversion."),
     FormatSpec("email", (".eml",), "docling", "email", False, None,
                "RFC-822 message. No probe: Docling rewrites the headers it keeps (dates are "
                "normalised) and drops the ones it does not."),
@@ -649,6 +651,10 @@ def to_markdown(src: Path, spec: FormatSpec, *, models: Path | None = None, log=
 
     def accept(reply, docling):
         md = reply["markdown"]
+        # A LaTeX source's includes are decided before the gates: a root that only includes its
+        # chapters converts, in the private copy, to no words, and the refusal it is owed names its
+        # includes and says to flatten it, not that the output was empty.
+        warnings = latex_verdict(reply["notes"], src.name) if spec.token == "latex" else []
         cov, missing, probe = verify_conversion(real, spec, md)
         stats = {
             "converted_chars": len(md),
@@ -669,7 +675,10 @@ def to_markdown(src: Path, spec: FormatSpec, *, models: Path | None = None, log=
         if probe.error:
             stats["raw_coverage_probe_error"] = probe.error
         if spec.token == "latex":
-            for line in latex_verdict(reply["notes"], src.name):
+            # What the conversion is known to lack, as `raw_coverage_missing` is, so `run.json`
+            # tells a note missing its bibliography from one missing nothing.
+            stats["latex_not_read"] = _latex_not_read(reply["notes"])
+            for line in warnings:
                 log(line)
         return Conversion(markdown=md, pages=reply["pages"], extractor=f"docling {docling}",
                           stats=stats, arm=f"docling-{spec.token}", source_sha256=checksum)
@@ -716,8 +725,9 @@ def latex_verdict(notes: list[dict], name: str) -> list[str]:
     """What the worker saw in a LaTeX source, decided: raises ConversionRefused (exit 3) for an
     include in the body, wherever docling would or would not read it, and for a command on
     `LATEX_REFUSED_COMMANDS`; returns a warning for each command on `LATEX_WARNED_COMMANDS` and
-    each include in the preamble, neither of which docling reads. A command the engine does not
-    know is refused: the worker and the engine come from one tree, so it is never expected."""
+    each include at the top of the preamble, neither of which docling reads. A command the engine
+    does not know is refused: the worker and the engine come from one tree, so it is never
+    expected."""
     def at(note) -> str:
         where = f"line {note['line']}" if note["line"] is not None else "an included file"
         return f"{where}, {printable(note['command'])}"
@@ -729,8 +739,10 @@ def latex_verdict(notes: list[dict], name: str) -> list[str]:
     for n in includes:
         if not n["name"]:
             shown.append(f"{at(n)} (docling does not read an include there)")
-        else:
+        elif n["read"]:
             shown.append(f"{at(n)} (docling reads it as {printable(n['name'])})")
+        else:
+            shown.append(f"{at(n)} (docling names it {printable(n['name'])} and reads nothing)")
     shown += [f"{at(n)} (docling does not read \\{printable(n['macro'])}, so that text would be "
               "missing)" for n in refused]
     if shown:
@@ -741,14 +753,27 @@ def latex_verdict(notes: list[dict], name: str) -> list[str]:
             + ". A LaTeX source of several files is not supported yet. Flatten it into one file "
               "(latexpand does this) and ingest that.")
     warnings = []
-    for n in notes:
+    for n in _latex_omitted(notes):
         if n["kind"] == "preamble":
-            warnings.append(f"WARNING (latex): {printable(name)} {at(n)}: an include in the "
-                            "preamble is not read; docling reads only the body.")
-        elif n["kind"] == "command":
+            warnings.append(f"WARNING (latex): {printable(name)} {at(n)}: an include at the top of "
+                            "the preamble is not read; docling reads only the body.")
+        else:
             warnings.append(f"WARNING (latex): {printable(name)} {at(n)}: not read; docling does "
                             f"not read \\{printable(n['macro'])}.")
     return warnings
+
+
+def _latex_omitted(notes: list[dict]) -> list[dict]:
+    """The notes of what a source reads that its conversion leaves out and does not refuse: an
+    include at the top of the preamble, and a command on `LATEX_WARNED_COMMANDS`."""
+    return [n for n in notes if n["kind"] == "preamble"
+            or n["kind"] == "command" and n["macro"] in LATEX_WARNED_COMMANDS]
+
+
+def _latex_not_read(notes: list[dict]) -> list[dict]:
+    """`_latex_omitted`, as `run.json` records it: each one's line, command and macro."""
+    return [{"line": n["line"], "command": n["command"], "macro": n["macro"]}
+            for n in _latex_omitted(notes)]
 
 
 def need_extra(spec: FormatSpec) -> None:
