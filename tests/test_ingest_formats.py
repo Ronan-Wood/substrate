@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import pytest
 import sys
 import tempfile
 import zipfile
@@ -766,9 +767,8 @@ def test_a_markdown_note_falls_back_to_its_filename_too() -> None:
 
 # ---------------------------------------------------------------- docling round-trip (opt-in)
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_opting_in_to_the_round_trips_needs_docling() -> None:
-    if not DOCLING_TESTS:
-        return
     import importlib.util
 
     assert importlib.util.find_spec("docling") is not None, (
@@ -787,10 +787,9 @@ def _roundtrip(src: Path, *expect: str) -> convert.Conversion:
     return conv
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_docx() -> None:
     """The real thing, end to end. Opt-in: SUBSTRATE_DOCLING_TESTS=1."""
-    if not DOCLING_TESTS:
-        return
     src = _docx(_tmp() / "review.docx", ["Quarterly Substrate Review",
                                          "The engine ingested six scopes without a refusal."],
                 valid=True)
@@ -805,9 +804,8 @@ def test_docling_roundtrip_docx() -> None:
     assert conv.stats["docling_status"].endswith("SUCCESS")
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_pptx() -> None:
-    if not DOCLING_TESTS:
-        return
     import pptx
 
     deck = pptx.Presentation()
@@ -819,9 +817,8 @@ def test_docling_roundtrip_pptx() -> None:
     _roundtrip(src, "Quarterly Substrate Review", "Six scopes ingested without a refusal")
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_xlsx() -> None:
-    if not DOCLING_TESTS:
-        return
     import openpyxl
 
     book = openpyxl.Workbook()
@@ -832,61 +829,54 @@ def test_docling_roundtrip_xlsx() -> None:
     _roundtrip(src, "scope", "harbour", "140")
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_html() -> None:
-    if not DOCLING_TESTS:
-        return
     src = _tmp() / "review.html"
     src.write_text("<html><body><h1>Quarterly Substrate Review</h1>"
                    "<p>Six scopes ingested without a refusal.</p></body></html>", "utf-8")
     _roundtrip(src, "# Quarterly Substrate Review", "Six scopes ingested without a refusal.")
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_csv() -> None:
-    if not DOCLING_TESTS:
-        return
     src = _tmp() / "scopes.csv"
     src.write_text("scope,notes\nharbour,140\nmeadow,222\n", "utf-8")
     _roundtrip(src, "scope", "harbour", "222")
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_vtt() -> None:
-    if not DOCLING_TESTS:
-        return
     src = _tmp() / "call.vtt"
     src.write_text("WEBVTT\n\n00:00.000 --> 00:02.000\nThe engine ingested six scopes.\n\n"
                    "00:02.000 --> 00:04.000\nNone of them was refused.\n", "utf-8")
     _roundtrip(src, "The engine ingested six scopes.", "None of them was refused.")
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_asciidoc() -> None:
-    if not DOCLING_TESTS:
-        return
     src = _tmp() / "review.adoc"
     src.write_text("= Quarterly Substrate Review\n\nSix scopes ingested without a refusal.\n", "utf-8")
     _roundtrip(src, "Quarterly Substrate Review", "Six scopes ingested without a refusal.")
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_latex() -> None:
-    if not DOCLING_TESTS:
-        return
     src = _tmp() / "review.tex"
     src.write_text("\\documentclass{article}\\begin{document}\\section{Quarterly Review}"
                    "Six scopes ingested without a refusal.\\end{document}\n", "utf-8")
     _roundtrip(src, "Quarterly Review", "Six scopes ingested without a refusal.")
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_email() -> None:
-    if not DOCLING_TESTS:
-        return
     src = _tmp() / "review.eml"
     src.write_text("From: sender@example.com\nTo: reader@example.com\nSubject: Quarterly review\n\n"
                    "Six scopes ingested without a refusal.\n", "utf-8")
     _roundtrip(src, "Quarterly review", "Six scopes ingested without a refusal.")
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_epub() -> None:
-    if not DOCLING_TESTS:
-        return
     src = _tmp() / "review.epub"
     opf = ('<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" '
            'unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
@@ -908,13 +898,12 @@ def test_docling_roundtrip_epub() -> None:
     _roundtrip(src, "Quarterly Substrate Review", "Six scopes ingested without a refusal.")
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_html_is_not_slowed_by_deep_nesting() -> None:
     """Docling's HTML reader runs a `p:has(...)` selector over every page, and soupsieve before 4.0
     took time polynomial in the nesting depth (GHSA-mmhr-3c5m-f64f): this 6 KB page took 9 to 42
     seconds to convert on soupsieve 2.9, and 0.4 on 4.0.1. Timed as the worker times docling's
     conversion, so the worker's start, which is the docling import, is not counted."""
-    if not DOCLING_TESTS:
-        return
     src = _tmp() / "nested.html"
     src.write_text("<html><body><p>Quarterly review</p>" + "<p>" * 2000 + "deep text</body></html>",
                    "utf-8")
@@ -924,11 +913,10 @@ def test_docling_roundtrip_html_is_not_slowed_by_deep_nesting() -> None:
     assert "deep text" in conv.markdown and conv.stats["raw_coverage"] == 1.0
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_roundtrip_email_with_a_received_date_past_int64() -> None:
     """mail-parser before 4.6.3 raised OverflowError on a `Received` date whose year overflows
     int64 (GHSA-xhrq-2mqv-q8wx), and Docling refused the whole message. A sender writes that header."""
-    if not DOCLING_TESTS:
-        return
     src = _tmp() / "hop.eml"
     src.write_bytes(
         b"Received: from x ([192.0.2.1]) by mx.example; Tue, 7 Mar 292277026596 14:29:24 +0000\r\n"
@@ -941,12 +929,11 @@ def test_docling_roundtrip_email_with_a_received_date_past_int64() -> None:
     assert "six scopes" in conv.markdown and "without a refusal." in conv.markdown
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_a_missing_piece_of_docling_is_the_converters_fault_not_the_files() -> None:
     """docling imports `ocrmac` and `docling-parse` only when a pipeline first runs, and reports
     them missing as a bare ImportError from `convert`. Refusing that as the FILE's fault (exit 3)
     told an operator with `convert` but not `convert-ml` that their image was unsafe to index."""
-    if not DOCLING_TESTS:
-        return
     from docling.document_converter import DocumentConverter
 
     from substrate.extract import worker
@@ -965,9 +952,8 @@ def test_a_missing_piece_of_docling_is_the_converters_fault_not_the_files() -> N
     assert reply["type"] == "needs_extra" and "ocrmac" in reply["error"], reply
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_refuses_a_file_whose_bytes_disagree_with_its_extension() -> None:
-    if not DOCLING_TESTS:
-        return
     src = _tmp() / "liar.docx"
     src.write_text("<html><body><h1>Not a Word document</h1></body></html>", "utf-8")
     try:
@@ -983,6 +969,11 @@ if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(dict(globals()).items()):
         if not name.startswith("test_") or not callable(fn):
+            continue
+        # The skipif marks are the opt-in; honour the same condition pytest does.
+        if any(m.name == "skipif" and m.args and m.args[0]
+               for m in getattr(fn, "pytestmark", ())):
+            print(f"  SKIP  {name}: needs SUBSTRATE_DOCLING_TESTS=1")
             continue
         try:
             fn()
@@ -1015,12 +1006,11 @@ def _epub(src: Path) -> Path:
     return src
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_the_engine_process_never_imports_docling_for_any_format() -> None:
     """D2: every conversion runs in the worker. A fresh interpreter ingests one file of each
     `convert` format through `cli.main`; after each, none of docling, torch, transformers, OpenCV or
     ocrmac is in its `sys.modules`, and nothing was written under its home folder's caches."""
-    if not DOCLING_TESTS:
-        return
     import json
     import os
     import subprocess
@@ -1075,11 +1065,10 @@ def test_the_engine_process_never_imports_docling_for_any_format() -> None:
     assert not (home / ".cache").exists(), list((home / ".cache").rglob("*"))
 
 
+@pytest.mark.skipif(not DOCLING_TESTS, reason="runs docling's reader: needs SUBSTRATE_DOCLING_TESTS=1")
 def test_docling_failing_while_it_renders_a_document_is_a_refusal_not_a_fault() -> None:
     """An exception after `convert()` returned is docling's answer about this file, every time: a
     refusal, never a crashed worker to retry and quarantine."""
-    if not DOCLING_TESTS:
-        return
     from docling.datamodel.base_models import ConversionStatus
     from docling.document_converter import DocumentConverter
 
