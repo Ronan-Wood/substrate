@@ -29,7 +29,7 @@ convert = [
     # The conversion worker walks a LaTeX source with pylatexenc (`_walked` in
     # `substrate/extract/worker.py`), with docling's context, to find what it includes. Imported
     # directly, so declared here rather than left to docling-slim's `format-latex`.
-    "pylatexenc>=2.10,<3",
+    "pylatexenc>=2.11,<3",
 ]
 # docling's PDF layout and table models, and image OCR. Everything `convert` has, plus torch.
 convert-ml = [
