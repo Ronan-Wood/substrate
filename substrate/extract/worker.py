@@ -236,10 +236,18 @@ def convert_document(request: dict) -> dict:
 #   vanish. It is bounded as docling bounds its own parse: `convert.LATEX_WALK_SECONDS`, then a
 #   refusal.
 # - THE SEAMS: the include branch of docling's handler, watched while it converts. It names what
-#   docling read each include as, and whether it read a file for it. `MacroHandlerMixin.
-#   _extract_macro_arg` and `macros.decode_latex_content` are private names inside docling, so the
-#   first LaTeX conversion checks them and runs a canary (`_latex_unusable`); without them a source
-#   with any include is refused, never converted with it dropped.
+#   docling read each include as, and whether it read it. `MacroHandlerMixin._extract_macro_arg`
+#   and `macros.decode_latex_content` are private names inside docling, so the first LaTeX
+#   conversion checks them and runs a canary (`_latex_unusable`); without them a source with any
+#   include is refused, never converted with it dropped.
+# - READ means three things: the read seam returned text for the include, the path is a regular
+#   file, and docling then logged its own success line for that exact path (`Loaded input file:
+#   <path>`, at DEBUG, on the `docling.backend.latex.handlers.macros` logger), which it logs only
+#   once it has processed the file. Docling catches a failure after the read and only logs it, so
+#   a file that decoded and then failed would otherwise count as read with its text missing. The
+#   line alone is not enough either: docling logs it for a directory it could not read. The canary
+#   requires the line, so a docling that rewords or drops it fails closed. Docling's warnings for
+#   an include it skips (outside its folder, a cycle, too deep) are kept as the include's reason.
 
 # The environments docling reads as code (`handlers/environments.py`), whose body it never parses.
 LATEX_CODE = frozenset({"verbatim", "lstlisting", "minted"})
@@ -259,8 +267,12 @@ class _TooMany(Exception):
 class _Watch:
     """What `_watching` saw: each include docling handled, and how many files it read for them."""
 
-    def __init__(self) -> None:
+    def __init__(self, root: Path) -> None:
+        self.root = root        # the folder docling resolves includes against: the root's own
         self.seen: list[dict] = []
+        # id of each text docling read for a member, to its path under `root` and the text, which
+        # this holds so the id stays its own
+        self.files: dict[int, tuple[str, str]] = {}
         self.reads = 0
         self.chars = 0          # read for includes, against `convert.LATEX_MAX_BYTES`
         self.over = False       # past either bound, or `frames.MAX_NOTES` includes
@@ -284,7 +296,7 @@ def _latex_start(reply: dict, path: str) -> tuple[dict | None, list[dict], _Watc
     """Before docling converts: the walk, and whether the seams can watch. An answer to send
     instead of converting, or None; the walk's notes; what to watch with, or None."""
     try:
-        walked = _latex_walk(path)
+        walked = _latex_walk([(None, _latex_text(Path(path).read_bytes()))])
     except ImportError as e:
         return {**reply, "type": "needs_extra", "error": str(e)[:frames.MAX_SENTENCE]}, [], None
     except _TooMany:
@@ -294,7 +306,7 @@ def _latex_start(reply: dict, path: str) -> tuple[dict | None, list[dict], _Watc
                                f"walked ({type(e).__name__}: {e})"), [], None
     unusable = _latex_unusable()
     if unusable is None:
-        return None, walked, _Watch()
+        return None, walked, _Watch(Path(path).parent)
     if any(n["kind"] != "command" for n in walked):
         return _refusal(reply, f"this docling cannot report includes ({unusable}), so a LaTeX "
                                "source that includes another file is not converted"), [], None
@@ -303,7 +315,8 @@ def _latex_start(reply: dict, path: str) -> tuple[dict | None, list[dict], _Watc
 
 def _latex_finish(reply: dict, walked: list[dict], watch: _Watch | None
                   ) -> tuple[dict | None, list[dict]]:
-    """After docling converted: an answer to send instead, or None, and the notes."""
+    """After docling converted: an answer to send instead, or None, and the notes, the walk of
+    every file docling read for an include among them."""
     from substrate.extract import convert
 
     if watch is not None and watch.over:
@@ -314,6 +327,17 @@ def _latex_finish(reply: dict, walked: list[dict], watch: _Watch | None
             return _refusal(reply, f"its includes read more than {convert.LATEX_MAX_BYTES:,} "
                                    "characters, which this engine does not convert"), []
         return _too_many(reply), []
+    if watch is not None and watch.files:
+        members: dict[str, str] = {}
+        for rel, text in watch.files.values():
+            members.setdefault(rel, text)       # each file's first text, in the order read
+        try:
+            walked = walked + _latex_walk(list(members.items()))
+        except _TooMany:
+            return _too_many(reply), []
+        except Exception as e:  # noqa: BLE001 — an included file that cannot be walked hides includes
+            return _refusal(reply, f"this docling cannot report includes: an included file could "
+                                   f"not be walked ({type(e).__name__}: {e})"), []
     notes = _latex_notes(walked, watch.seen if watch is not None else [])
     if len(notes) > frames.MAX_NOTES:
         return _too_many(reply), []
@@ -345,12 +369,13 @@ def latex_line(ends: list[int], at: int) -> int:
     return bisect.bisect_right(ends, at) + 1
 
 
-def _latex_walk(path: str) -> list[dict]:
-    """The source's includes and unfollowed commands, in order. The whole walk, parse and all, is
-    bounded by `convert.LATEX_WALK_SECONDS` as docling bounds its own parse: in a thread joined
-    with a timeout. Raises ImportError where docling's LaTeX reader is not whole, _TooMany past
-    `frames.MAX_NOTES`, TimeoutError, and anything else the walk raises, which the caller answers
-    as a refusal."""
+def _latex_walk(texts: list[tuple[str | None, str]]) -> list[dict]:
+    """The includes and unfollowed commands of each text, `(name, text)`, in order: the root's,
+    named None, or each member's as docling read it, named by its path under the root's folder. The
+    whole walk, parse and all, is bounded by `convert.LATEX_WALK_SECONDS` as docling bounds its own
+    parse: in a thread joined with a timeout. Raises ImportError where docling's LaTeX reader is
+    not whole, _TooMany past `frames.MAX_NOTES`, TimeoutError, and anything else the walk raises,
+    which the caller answers as a refusal."""
     import threading
 
     from docling.backend.latex.utils.latex_context import LATEX_CONTEXT_DB
@@ -358,12 +383,14 @@ def _latex_walk(path: str) -> list[dict]:
 
     from substrate.extract import convert
 
-    text = _latex_text(Path(path).read_bytes())
     out: list = []
 
     def walk() -> None:
         try:
-            out.append(_walked(text, LATEX_CONTEXT_DB, latexwalker))
+            found: list[dict] = []
+            for name, text in texts:
+                found += _walked(text, LATEX_CONTEXT_DB, latexwalker, name, len(found))
+            out.append(found)
         except BaseException as e:  # noqa: BLE001 — handed back to the caller's thread
             out.append(e)
 
@@ -377,9 +404,11 @@ def _latex_walk(path: str) -> list[dict]:
     return out[0]
 
 
-def _walked(text: str, context, lw) -> list[dict]:
-    """`_latex_walk`'s work, on its thread. Each note costs a bounded slice of `text`, never the
-    text of its whole subtree, so a deeply nested source costs no more than a flat one."""
+def _walked(text: str, context, lw, file: str | None = None, before: int = 0) -> list[dict]:
+    """`_latex_walk`'s work for one file, on its thread, `before` notes already found. Each note
+    costs a bounded slice of `text`, never the text of its whole subtree, so a deeply nested source
+    costs no more than a flat one. A member is all body: docling reads only what the body
+    includes."""
     from substrate.extract import convert
 
     nodes = lw.LatexWalker(text, tolerant_parsing=True, latex_context=context).get_latex_nodes()[0]
@@ -400,10 +429,11 @@ def _walked(text: str, context, lw) -> list[dict]:
     found: list[dict] = []
 
     def note(kind, macro, shown, node):
-        if len(found) >= frames.MAX_NOTES:
+        if before + len(found) >= frames.MAX_NOTES:
             raise _TooMany
         found.append({"kind": kind, "macro": macro[:frames.MAX_SHORT], "command": _shown(shown),
-                      "line": latex_line(ends, node.pos), "name": None, "read": False})
+                      "line": latex_line(ends, node.pos), "name": None, "read": False,
+                      "file": file, "target": None, "why": None})
 
     def visit(nodelist, body: bool) -> None:
         nodelist = [n for n in nodelist or [] if n is not None]
@@ -444,7 +474,7 @@ def _walked(text: str, context, lw) -> list[dict]:
     # Outside a `document` environment, docling reads the whole source as its body. Inside the
     # preamble, only what is at the top is the preamble's own: one in a command's argument or a
     # group may be expanded into the body (`\AtBeginDocument{\input{x}}`, `\title{\input{x}}`).
-    visit(nodes, not has_document(nodes))
+    visit(nodes, file is not None or not has_document(nodes))
     return found
 
 
@@ -467,16 +497,33 @@ def _children(node) -> list:
     return list(getattr(node, "nodelist", None) or []) + _arguments(node)
 
 
+# Docling's own lines, on the logger of its include branch, that `_watching` reads.
+_LOADED = "Loaded input file: "
+_SKIPPED = (("Path traversal attempt blocked for input file: ", "outside"),
+            ("Invalid path for input file (different drive or traversal): ", "outside"),
+            ("Circular \\input detected: ", "cycle"),
+            ("\\input depth limit (10) reached, skipping: ", "depth"))
+_FAILED = "Failed to load input file "
+
+
 @contextlib.contextmanager
 def _watching(watch: _Watch):
     """Docling's include branch, watched: each include it handles, with the name it read the
-    include as and whether it read a file for it. Past `_MAX_INCLUDE_READS` reads, past
-    `convert.LATEX_MAX_BYTES` characters read, or past `frames.MAX_NOTES` includes, every further
-    include fails at once, so a source cannot expand without bound."""
+    include as, the path it read for it, and its own lines about it. Past `_MAX_INCLUDE_READS`
+    reads, past `convert.LATEX_MAX_BYTES` characters read, or past `frames.MAX_NOTES` includes,
+    every further include fails at once, so a source cannot expand without bound. The logger's
+    level and handlers are put back as they were, however the conversion ends."""
+    import logging
+
     from docling.backend.latex.handlers import macros
 
     mixin = macros.MacroHandlerMixin
     extract, decode = mixin._extract_macro_arg, macros.decode_latex_content
+    log = logging.getLogger(macros.__name__)
+
+    def file_of(node) -> str | None:
+        source = getattr(getattr(node, "parsing_state", None), "s", None)
+        return watch.files[id(source)][0] if id(source) in watch.files else None
 
     def named(self, node):
         value = extract(self, node)
@@ -485,7 +532,9 @@ def _watching(watch: _Watch):
                 watch.over = True
             else:
                 watch.seen.append({"macro": node.macroname, "command": _written(node),
-                                   "name": value, "read": False})
+                                   "name": value, "read": False, "file": file_of(node),
+                                   "plain": _plain(node, value), "path": None, "decoded": False,
+                                   "confirmed": False, "why": None})
         return value
 
     def read(path):
@@ -496,23 +545,107 @@ def _watching(watch: _Watch):
             watch.over = True
             raise RuntimeError("too many includes")
         content = decode(path)
-        if watch.seen and isinstance(content, str) and Path(path).is_file():
-            watch.reads += 1
-            watch.chars += len(content)
-            watch.seen[-1]["read"] = True
+        if watch.seen:
+            record = watch.seen[-1]
+            record["path"] = str(path)
+            if isinstance(content, str) and Path(path).is_file():
+                record["decoded"] = True
+                watch.reads += 1
+                watch.chars += len(content)
+                rel = _under(Path(path), watch.root)
+                if rel is not None:
+                    watch.files[id(content)] = (rel, content)
         return content
 
+    class Lines(logging.Handler):
+        def emit(self, entry) -> None:
+            try:
+                said = entry.getMessage()
+            except Exception:  # noqa: BLE001 — a line it cannot render says nothing
+                return
+            _heard(watch, said)
+
+    handler, level = Lines(logging.DEBUG), log.level
     mixin._extract_macro_arg, macros.decode_latex_content = named, read
+    log.addHandler(handler)
+    log.setLevel(logging.DEBUG)
     try:
         yield
     finally:
+        log.setLevel(level)
+        log.removeHandler(handler)
         mixin._extract_macro_arg, macros.decode_latex_content = extract, decode
+        for record in watch.seen:
+            record["read"] = record["decoded"] and record["confirmed"]
+            if record["decoded"] and not record["confirmed"] and record["why"] is None:
+                record["why"] = "failed"
+
+
+def _heard(watch: _Watch, said: str) -> None:
+    """One of docling's lines, applied to the include it is about. The success line confirms the
+    last read of exactly its path, never one whose path merely starts or ends with it; a skip
+    gives the last include of that name docling did not read its reason; a failed load marks the
+    last unconfirmed read of that name failed."""
+    if said.startswith(_LOADED):
+        at = said[len(_LOADED):]
+        for record in reversed(watch.seen):
+            if record["path"] == at and record["decoded"] and not record["confirmed"]:
+                record["confirmed"] = True
+                return
+        return
+    for prefix, why in _SKIPPED:
+        if said.startswith(prefix):
+            name = said[len(prefix):]
+            for record in reversed(watch.seen):
+                if record["name"] == name and record["why"] is None and record["path"] is None:
+                    record["why"] = why
+                    return
+            return
+    if said.startswith(_FAILED):
+        for record in reversed(watch.seen):
+            if record["decoded"] and not record["confirmed"] and said.startswith(
+                    f"{_FAILED}{record['name']}: "):
+                record["why"] = "failed"
+                return
+
+
+def _under(path: Path, root: Path) -> str | None:
+    """`path` as docling built it, relative to the root's folder, or None outside it."""
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return None
+
+
+def _plain(node, name) -> bool:
+    """Whether docling read an include's name exactly as it is written: one braced group whose
+    text is the name (`\\input body` reads `b`; `ch~one` reads `chone`; `chapter_1` is as written)."""
+    args = getattr(getattr(node, "nodeargd", None), "argnlist", None) or []
+    arg = args[-1] if args else None
+    if not isinstance(name, str) or type(arg).__name__ != "LatexGroupNode":
+        return False
+    try:
+        return arg.latex_verbatim() == "{" + name + "}"
+    except Exception:  # noqa: BLE001 — a group that cannot be shown is not one read as written
+        return False
+
+
+def _target(name: str) -> str | None:
+    """The path docling reads for an include's name, under the root's folder: the name, with
+    `.tex` added when it has no suffix (`macros.py`, the include branch). None when there is none."""
+    from pathlib import PurePosixPath
+
+    try:
+        path = PurePosixPath(name)
+        return str(path if path.suffix else path.with_suffix(".tex")) if name else None
+    except ValueError:
+        return None
 
 
 def _latex_notes(walked: list[dict], seen: list[dict]) -> list[dict]:
-    """The walk's notes, each include given the name docling read it as when docling handled it
-    (matched by its text, in order), then every include docling handled that the walk did not see
-    (one in another file, or one docling's own preprocessing made)."""
+    """The walk's notes, each include given what docling did with it when docling handled it
+    (matched by its file and text, in order), then every include docling handled that the walk did
+    not see (one docling's own preprocessing made)."""
     import collections
 
     notes = [dict(n) for n in walked]
@@ -521,17 +654,21 @@ def _latex_notes(walked: list[dict], seen: list[dict]) -> list[dict]:
     # the same text is the body's to match.
     for n in sorted(notes, key=lambda n: n["kind"] == "preamble"):
         if n["macro"] in ("input", "include"):
-            pending.setdefault(n["command"], collections.deque()).append(n)
+            pending.setdefault((n["file"], n["command"]), collections.deque()).append(n)
     for record in seen:
-        shown, name = _shown(str(record["command"])), _shown(str(record["name"] or ""))
-        queue = pending.get(shown)
+        shown, name = _shown(str(record["command"])), str(record["name"] or "")
+        target = _target(name)
+        did = {"name": _shown(name), "read": record["read"],
+               "target": target if target is not None and len(target) <= frames.MAX_PATH else None,
+               "why": record["why"] or (None if record["plain"] else "written-differently")}
+        queue = pending.get((record["file"], shown))
         if queue:
             # Docling reads some of the preamble too (`\title`'s argument, measured): an include
             # it handled there is one whose text reaches the note, so it is the body's.
-            queue.popleft().update(kind="include", name=name, read=record["read"])
+            queue.popleft().update(kind="include", **did)
         else:
             notes.append({"kind": "include", "macro": record["macro"], "command": shown,
-                          "line": None, "name": name, "read": record["read"]})
+                          "line": None, "file": record["file"], **did})
     return notes
 
 
@@ -564,9 +701,9 @@ def _latex_canary() -> str | None:
             return "its include reader is not the one this engine watches"
     except (TypeError, ValueError):
         return "its include handler cannot be inspected"
-    watch = _Watch()
     try:
         with tempfile.TemporaryDirectory() as tmp:
+            watch = _Watch(Path(tmp))
             root = Path(tmp) / "canary.tex"
             root.write_text("\\documentclass{article}\\begin{document}Canary words.\n"
                             "\\input{canary-part}\n\\end{document}\n", encoding="utf-8")

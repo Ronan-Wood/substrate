@@ -27,7 +27,8 @@ import test_convert_worker as _worker_tests  # noqa: E402
 from test_convert_worker import ROOT, _fake, _no_spawn, _worker  # noqa: E402
 
 from substrate import cli  # noqa: E402
-from substrate.extract import convert, convert_frames as frames, worker, worker_client  # noqa: E402
+from substrate.extract import convert, convert_frames as frames, latex_set, snapshot  # noqa: E402
+from substrate.extract import worker, worker_client  # noqa: E402
 from substrate.extract.base import sha256_file  # noqa: E402
 
 fast = _worker_tests.fast
@@ -38,7 +39,18 @@ NEEDS_DOCLING = pytest.mark.skipif(not DOCLING,
 
 def _note(**over) -> dict:
     return {"kind": "include", "macro": "input", "command": "\\input{chapter}", "line": 3,
-            "name": "chapter", "read": False, **over}
+            "name": "chapter", "read": False, "file": None, "target": "chapter.tex", "why": None,
+            **over}
+
+
+@pytest.fixture
+def alone(tmp_path):
+    """The set of a source that has read nothing beside itself."""
+    src = tmp_path / "alone" / "paper.tex"
+    src.parent.mkdir()
+    src.write_text("Words.")
+    with snapshot.snapshot(src) as snap:
+        yield latex_set.LatexSet(snap)
 
 
 def _latex(folder: Path, body: str, files: dict[str, str] | None = None, preamble: str = "") -> Path:
@@ -125,81 +137,88 @@ def test_a_worker_whose_notes_disagree_with_its_header_is_a_protocol_fault(monke
 
 # ---------------------------------------------------------------- the engine's verdict
 
-def test_an_include_in_the_body_is_refused_naming_its_line_command_and_docling_s_name() -> None:
+def test_an_include_in_the_body_is_refused_naming_its_line_command_and_why(alone) -> None:
     with pytest.raises(convert.ConversionRefused) as e:
-        convert.latex_verdict([_note(name="chapter.v2", command="\\input{chapter.v2}", read=True)],
-                              "paper.tex")
+        convert.latex_verdict([_note(read=False)], "paper.tex", alone)
     assert str(e.value) == (
-        "latex: paper.tex reads another file: line 3, \\input{chapter.v2} (docling reads it as "
-        "chapter.v2). A LaTeX source of several files is not supported yet. Flatten it into one "
+        "latex: paper.tex reads another file: line 3, \\input{chapter} (chapter.tex is not "
+        "there). A LaTeX source of several files is not supported yet. Flatten it into one "
         "file (latexpand does this) and ingest that.")
 
 
-def test_an_include_docling_names_and_does_not_read_is_refused_as_such() -> None:
-    """Docling resolved the name and read no file for it (missing, outside the folder, a cycle):
-    the refusal is the same, and says no read took place."""
+def test_an_include_docling_reads_as_another_name_is_refused_as_such(alone) -> None:
+    """`\\input body` reads `b`: refused for that, even though docling read a file."""
+    note = _note(command="\\input body", name="b", read=True, target="b.tex",
+                 why="written-differently")
     with pytest.raises(convert.ConversionRefused,
-                       match=r"line 3, \\input\{chapter\} \(docling names it chapter and reads "
-                             r"nothing\)"):
-        convert.latex_verdict([_note(read=False)], "paper.tex")
+                       match=r"line 3, \\input body \(docling reads it as b, not as it is "
+                             r"written\)"):
+        convert.latex_verdict([note], "paper.tex", alone)
 
 
 @pytest.mark.parametrize("name", [None, ""])
-def test_an_include_docling_does_not_handle_is_refused_as_one_it_does_not_read(name) -> None:
+def test_an_include_docling_does_not_handle_is_refused_as_one_it_does_not_read(name,
+                                                                               alone) -> None:
     """Not handled at all, or handled with no name to read (`\\input` with nothing after it)."""
     with pytest.raises(convert.ConversionRefused,
                        match=r"line 7, \\textbf\{\\input\{t\}\} \(docling does not read an include "
                              r"there\)"):
-        convert.latex_verdict([_note(command="\\textbf{\\input{t}}", line=7, name=name)], "p.tex")
+        convert.latex_verdict([_note(command="\\textbf{\\input{t}}", line=7, name=name)], "p.tex",
+                              alone)
 
 
-def test_an_include_found_only_in_another_file_is_placed_there() -> None:
-    with pytest.raises(convert.ConversionRefused, match=r"an included file, \\input\{sub/t3\}"):
-        convert.latex_verdict([_note(command="\\input{sub/t3}", line=None, name="sub/t3")], "p.tex")
+def test_an_include_in_an_included_file_is_placed_in_that_file(alone) -> None:
+    with pytest.raises(convert.ConversionRefused, match=r"t2\.tex line 4, \\input\{sub/t3\}"):
+        convert.latex_verdict([_note(command="\\input{sub/t3}", line=4, name="sub/t3",
+                                     file="t2.tex")], "p.tex", alone)
+    with pytest.raises(convert.ConversionRefused, match=r"a line docling made, \\input\{t\}"):
+        convert.latex_verdict([_note(command="\\input{t}", line=None)], "p.tex", alone)
 
 
 @pytest.mark.parametrize("macro", sorted(convert.LATEX_REFUSED_COMMANDS) + ["includeall"])
-def test_a_command_whose_text_docling_drops_is_refused(macro) -> None:
+def test_a_command_whose_text_docling_drops_is_refused(macro, alone) -> None:
     """The refuse list, and a command the engine does not know, which it refuses: the worker and
     the engine come from one tree."""
     note = _note(kind="command", macro=macro, command=f"\\{macro}{{a}}", name=None)
     with pytest.raises(convert.ConversionRefused,
                        match=rf"docling does not read \\{macro}, so that text would be missing"):
-        convert.latex_verdict([note], "paper.tex")
+        convert.latex_verdict([note], "paper.tex", alone)
 
 
 @pytest.mark.parametrize("macro", sorted(convert.LATEX_WARNED_COMMANDS))
-def test_a_command_on_the_warn_list_is_named_and_the_source_converted(macro) -> None:
+def test_a_command_on_the_warn_list_is_named_and_the_source_converted(macro,
+                                                                       alone) -> None:
     note = _note(kind="command", macro=macro, command=f"\\{macro}{{refs}}", name=None, line=9)
-    assert convert.latex_verdict([note], "paper.tex") == [
+    assert convert.latex_verdict([note], "paper.tex", alone) == [
         f"WARNING (latex): paper.tex line 9, \\{macro}{{refs}}: not read; docling does not read "
         f"\\{macro}."]
 
 
-def test_an_include_in_the_preamble_is_named_and_the_source_converted() -> None:
-    assert convert.latex_verdict([_note(kind="preamble", line=2, name=None)], "paper.tex") == [
+def test_an_include_in_the_preamble_is_named_and_the_source_converted(alone) -> None:
+    note = _note(kind="preamble", line=2, name=None)
+    assert convert.latex_verdict([note], "paper.tex", alone) == [
         "WARNING (latex): paper.tex line 2, \\input{chapter}: an include at the top of the "
         "preamble is not read; docling reads only the body."]
 
 
-def test_a_refusal_names_five_and_counts_the_rest() -> None:
+def test_a_refusal_names_five_and_counts_the_rest(alone) -> None:
     notes = [_note(line=n, command=f"\\input{{c{n}}}") for n in range(1, 9)]
     with pytest.raises(convert.ConversionRefused) as e:
-        convert.latex_verdict(notes, "paper.tex")
+        convert.latex_verdict(notes, "paper.tex", alone)
     assert "line 5, \\input{c5}" in str(e.value) and "line 6" not in str(e.value)
     assert "; and 3 more. A LaTeX source" in str(e.value)
 
 
-def test_the_verdict_shows_a_source_s_words_only_as_printable_text() -> None:
+def test_the_verdict_shows_a_source_s_words_only_as_printable_text(alone) -> None:
     note = _note(command="\\input{a\x1b[2Jb}", name="a\x1b[2Jb\u202e")
     with pytest.raises(convert.ConversionRefused) as e:
-        convert.latex_verdict([note], "pa\x07per.tex")
+        convert.latex_verdict([note], "pa\x07per.tex", alone)
     assert "\x1b" not in str(e.value) and "\x07" not in str(e.value)
     assert "\u202e" not in str(e.value)
 
 
-def test_a_source_with_nothing_to_report_has_no_verdict() -> None:
-    assert convert.latex_verdict([], "paper.tex") == []
+def test_a_source_with_nothing_to_report_has_no_verdict(alone) -> None:
+    assert convert.latex_verdict([], "paper.tex", alone) == []
 
 
 # ---------------------------------------------------------------- through the CLI
@@ -235,13 +254,13 @@ def test_a_root_that_only_includes_is_refused_naming_its_includes(monkeypatch, f
     """The common multi-file source: in the private copy it converts to no words, and the refusal
     it is owed names its includes and says to flatten it, not that the output was empty."""
     src = _latex(tmp_path / "p", "\\input{intro}\n\\input{method}")
-    notes = [_note(command="\\input{intro}", line=5, name="intro"),
-             _note(command="\\input{method}", line=6, name="method")]
+    notes = [_note(command="\\input{intro}", line=5, name="intro", target="intro.tex"),
+             _note(command="\\input{method}", line=6, name="method", target="method.tex")]
     _fake(monkeypatch, f"hello(); r = request(); converted(r, '', {notes!r}); bye()")
     rc, _, err = _ingest(["ingest", str(src), "--out", str(tmp_path / "out")])
     assert rc == 3, err
-    assert ("latex: paper.tex reads another file: line 5, \\input{intro} (docling names it intro "
-            "and reads nothing); line 6, \\input{method}") in err, err
+    assert ("latex: paper.tex reads another file: line 5, \\input{intro} (intro.tex is not "
+            "there); line 6, \\input{method} (method.tex is not there)") in err, err
     assert "Flatten it into one file" in err and "no word in them" not in err, err
 
 
@@ -300,8 +319,9 @@ def test_more_notes_than_a_reply_holds_once_merged_are_a_refusal(monkeypatch) ->
     """The walk and the watcher are each bounded; what docling handled that the walk did not see
     is added to the walk's notes, and that sum is bounded too, with the refusal that says so."""
     monkeypatch.setattr(frames, "MAX_NOTES", 2)
-    watch = worker._Watch()
-    watch.seen = [{"macro": "input", "command": "\\input{other}", "name": "other", "read": True}]
+    watch = worker._Watch(Path("."))
+    watch.seen = [{"macro": "input", "command": "\\input{other}", "name": "other", "read": True,
+                   "file": None, "plain": True, "why": None}]
     reply = {"v": 2, "id": 1}
     answer, notes = worker._latex_finish(reply, [_note(), _note(command="\\input{b}")], watch)
     assert answer == {**reply, "type": "refused", "reason": (
@@ -312,40 +332,50 @@ def test_more_notes_than_a_reply_holds_once_merged_are_a_refusal(monkeypatch) ->
 def test_docling_s_reading_is_matched_to_the_body_before_the_preamble() -> None:
     """One include written the same in the preamble and the body: docling handles the body's, so
     the refusal places that one on its line, and the preamble's is still only named."""
-    walked = [_note(kind="preamble", command="\\input{t1}", line=2, name=None),
-              _note(command="\\input{t1}", line=9, name=None)]
-    seen = [{"macro": "input", "command": "\\input{t1}", "name": "t1", "read": True}]
+    walked = [_note(kind="preamble", command="\\input{t1}", line=2, name=None, target=None),
+              _note(command="\\input{t1}", line=9, name=None, target=None)]
+    seen = [{"macro": "input", "command": "\\input{t1}", "name": "t1", "read": True, "file": None,
+             "plain": True, "why": None}]
     assert worker._latex_notes(walked, seen) == [
-        _note(kind="preamble", command="\\input{t1}", line=2, name=None),
-        _note(command="\\input{t1}", line=9, name="t1", read=True)]
+        _note(kind="preamble", command="\\input{t1}", line=2, name=None, target=None),
+        _note(command="\\input{t1}", line=9, name="t1", read=True, target="t1.tex")]
 
 
 def test_a_latex_conversion_s_deadline_holds_the_walk_too(monkeypatch, tmp_path) -> None:
-    """The walk and docling's parse each have their own time, so the worker is given both."""
+    """The walk and docling's parse each have their own time, so the worker is given both, in
+    each of a LaTeX source's rounds. And a LaTeX source is converted only from its snapshot."""
     monkeypatch.setattr(convert, "installed_extras", lambda: frozenset({"convert"}))
     monkeypatch.setattr(worker_client, "convert_deadline", lambda size: 7)
     given = {}
     monkeypatch.setattr(convert, "through_worker",
                         lambda *a, **kw: given.setdefault("budget", kw["budget"]))
-    for name, budget in (("paper.tex", 7 + convert.LATEX_WALK_SECONDS), ("notes.adoc", 7)):
+    rounds = (7 + 2 * convert.LATEX_WALK_SECONDS) * latex_set.MAX_ROUNDS
+    for name, budget in (("paper.tex", rounds), ("notes.adoc", 7)):
         given.clear()
         src = tmp_path / name
         src.write_text("Words.")
-        convert.to_markdown(src, convert.spec_for(src), log=lambda *_: None,
-                            checksum=sha256_file(src))
+        with snapshot.snapshot(src) as snap:
+            convert.to_markdown(snap.path, convert.spec_for(src), log=lambda *_: None,
+                                checksum=snap.checksum, snap=snap)
         assert given["budget"] == budget, name
+    with pytest.raises(ValueError, match="from its snapshot"):
+        convert.to_markdown(tmp_path / "paper.tex", convert.spec_for(tmp_path / "paper.tex"),
+                            log=lambda *_: None, checksum="0" * 64)
 
 
 def test_a_preamble_include_docling_reads_is_the_body_s() -> None:
     """Docling reads some of the preamble (`\\title`'s argument): an include it handled there
     reaches the note, so it is refused, not named. And one docling handled that the walk did not
     see keeps its own command."""
-    walked = [_note(kind="preamble", command="\\input{t1}", line=2, name=None)]
-    seen = [{"macro": "input", "command": "\\input{t1}", "name": "t1", "read": True},
-            {"macro": "include", "command": "\\include{t2}", "name": "t2", "read": False}]
+    walked = [_note(kind="preamble", command="\\input{t1}", line=2, name=None, target=None)]
+    seen = [{"macro": "input", "command": "\\input{t1}", "name": "t1", "read": True, "file": None,
+             "plain": True, "why": None},
+            {"macro": "include", "command": "\\include{t2}", "name": "t2", "read": False,
+             "file": None, "plain": True, "why": None}]
     assert worker._latex_notes(walked, seen) == [
-        _note(command="\\input{t1}", line=2, name="t1", read=True),
-        _note(macro="include", command="\\include{t2}", line=None, name="t2", read=False)]
+        _note(command="\\input{t1}", line=2, name="t1", read=True, target="t1.tex"),
+        _note(macro="include", command="\\include{t2}", line=None, name="t2", read=False,
+              target="t2.tex")]
 
 
 @pytest.mark.parametrize(("data", "line"), [
@@ -508,17 +538,20 @@ def _case(root: Path, case: str, preamble: str, body: str) -> Path:
     return src
 
 
-def _verdict(reply: dict) -> str:
+def _verdict(reply: dict, latex) -> str:
+    """The engine's verdict on a reply from a source docling read in its own folder: nothing it
+    read there is the set's, so every include it read is refused."""
     if reply["type"] != "converted":
         return f"{reply['type']}: {reply.get('reason') or reply.get('error')}"
     try:
-        return "warned" if convert.latex_verdict(reply["notes"], "paper.tex") else "converted"
+        warned = convert.latex_verdict(reply["notes"], "paper.tex", latex)
+        return "warned" if warned else "converted"
     except convert.ConversionRefused:
         return "refused"
 
 
 @NEEDS_DOCLING
-def test_every_include_form_is_decided_as_docling_reads_it(tmp_path) -> None:
+def test_every_include_form_is_decided_as_docling_reads_it(tmp_path, alone) -> None:
     """Runs docling's reader over every form, in a folder holding the files the forms name, so
     docling reads what it would read beside a real source. Whatever it reads beside the source is
     refused, and every form's verdict is pinned, so a docling upgrade that reads a form another
@@ -531,7 +564,7 @@ def test_every_include_form_is_decided_as_docling_reads_it(tmp_path) -> None:
         md = reply.get("markdown") or ""
         assert "Harbour words" in md, (case, reply)
         read = sorted(w for w in md.replace(".", " ").split() if w.startswith("MK"))
-        verdict = _verdict(reply)
+        verdict = _verdict(reply, alone)
         assert verdict == expected, (case, verdict, reply.get("notes"))
         assert not read or verdict == "refused", (case, read, verdict)
     # What the design note measured, so the test is of a reader that reads includes.
@@ -549,7 +582,8 @@ def test_every_include_form_is_decided_as_docling_reads_it(tmp_path) -> None:
     assert [(n["kind"], n["line"], n["name"]) for n in notes["tabular-cell"]] == [
         ("include", 5, None)]
     assert [(n["kind"], n["line"], n["name"]) for n in notes["title"]] == [("include", 2, "t1")]
-    assert [(n["line"], n["name"]) for n in notes["nested"]] == [(5, "t2"), (None, "sub/t3")]
+    assert [(n["file"], n["line"], n["name"]) for n in notes["nested"]] == [
+        (None, 5, "t2"), ("t2.tex", 2, "sub/t3")]
     assert [(n["command"], n["name"]) for n in notes["bare"]] == [("\\input b", "b")]
 
 
@@ -596,15 +630,15 @@ def test_a_docling_without_the_include_seams_refuses_any_include(tmp_path) -> No
 
 
 @NEEDS_DOCLING
-def test_a_source_with_no_include_converts_when_the_seams_are_missing(tmp_path) -> None:
+def test_a_source_with_no_include_converts_when_the_seams_are_missing(tmp_path, alone) -> None:
     """A source with no include is unaffected, and its bibliography is still named. Only a walk
     that cannot run refuses it, since then nothing shows it has no include."""
     sources = {"plain": _latex(tmp_path / "p", "Only words."),
                "warned": _latex(tmp_path / "w", "\\bibliography{refs}")}
     for change, code in _SEAMS_GONE.items():
         replies = _in_worker(sources, code)
-        assert _verdict(replies["plain"]) == "converted", (change, replies["plain"])
-        assert _verdict(replies["warned"]) == "warned", (change, replies["warned"])
+        assert _verdict(replies["plain"], alone) == "converted", (change, replies["plain"])
+        assert _verdict(replies["warned"], alone) == "warned", (change, replies["warned"])
     replies = _in_worker(sources, _WALK_GONE)
     assert all(r["type"] == "refused" and "could not be walked" in r["reason"]
                for r in replies.values()), replies
@@ -742,11 +776,11 @@ def test_a_root_of_only_includes_is_refused_by_name_through_a_real_worker(tmp_pa
     src.parent.mkdir()
     src.write_text("\\documentclass{article}\n\\begin{document}\n\\input{intro}\n"
                    "\\input{method}\n\\end{document}\n")
-    with pytest.raises(convert.ConversionRefused) as e:
-        convert.to_markdown(src, convert.spec_for(src), log=lambda *_: None,
-                            checksum=sha256_file(src))
-    assert ("reads another file: line 3, \\input{intro} (docling names it intro and reads "
-            "nothing); line 4, \\input{method}") in str(e.value), str(e.value)
+    with pytest.raises(convert.ConversionRefused) as e, snapshot.snapshot(src) as snap:
+        convert.to_markdown(snap.path, convert.spec_for(src), log=lambda *_: None,
+                            checksum=snap.checksum, snap=snap)
+    assert ("reads another file: line 3, \\input{intro} (intro.tex is not there); line 4, "
+            "\\input{method} (method.tex is not there)") in str(e.value), str(e.value)
 
 
 @NEEDS_DOCLING
@@ -754,7 +788,7 @@ def test_converting_a_latex_source_that_includes_is_refused_whoever_calls(tmp_pa
     """`to_markdown` itself, through a real worker: the refusal is the engine's, not the CLI's."""
     src = _latex(tmp_path / "p", "\\input{chapter}")
     with pytest.raises(convert.ConversionRefused,
-                       match=r"line 5, \\input\{chapter\} \(docling names it chapter and "
-                             r"reads nothing\)"):
-        convert.to_markdown(src, convert.spec_for(src), log=lambda *_: None,
-                            checksum=sha256_file(src))
+                       match=r"line 5, \\input\{chapter\} \(chapter\.tex is not there\)"), \
+            snapshot.snapshot(src) as snap:
+        convert.to_markdown(snap.path, convert.spec_for(src), log=lambda *_: None,
+                            checksum=snap.checksum, snap=snap)

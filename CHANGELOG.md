@@ -310,6 +310,15 @@ Every release of the engine, newest first. The format follows
   Docling read included files from beside the source, outside the note's checksum, and dropped a
   missing one without a word; the private copy holds the source alone, so it would drop them all.
   Flatten the document into one file to ingest it.
+  - Before it is refused, the files the source includes are read into the private copy, each
+    once, in rounds in one worker: a regular file under the source's folder, with no hidden path
+    as written or as a link resolves it, no `..` and no link out of the folder, at most 200 files
+    with the source and 64 MiB in all. All the files are printed, and the refusal of a source of
+    several files names the first five, or names each include it may not read and why: missing,
+    outside the folder, hidden, a cycle, nested too deep, written in a way docling reads
+    differently, or read and not converted by docling. Storing such a set is not built yet.
+  - A conversion that faults is quarantined against the set of files it was converting, so a
+    fixed chapter is tried again, and a set already quarantined is blocked before it is converted.
   - The includes are found by docling's own parser, in the conversion worker. The refusal names
     the first five, each with its line, the command as written, the name docling gives it and
     whether docling read a file for it, and counts the rest. An include docling does not read where

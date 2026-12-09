@@ -49,7 +49,13 @@ a folder that proves it is a copy an ingest left and touches nothing else. Once 
 resolved, no link in it is followed on macOS, and on Linux the opened file must be the one at that
 path where `/proc` says so. A file whose size or modification time moves while it is copied is
 refused. The worker converts the copy, which holds the source alone, so nothing beside a source is
-read, and figures are not read either.
+read, with one exception: for a LaTeX source, the files its body includes are read into the copy
+too, each read once by the code that copies the source (non-blocking, regular only, hashed as
+copied), and only a file under the source's own folder, with no hidden component as written or
+as a link resolves it, no `..`, no link that leaves the folder, at most 200 files with the source
+and 64 MiB in all, each file's size taken as it is opened.
+Such a source is then refused, as storing it is not built yet, and the copy is removed with the
+rest. Figures are not read.
 
 A LaTeX source whose body includes another file is refused rather than converted with the include
 missing, for every include docling's parser finds, in the worker, as `\input`, `\include` or a

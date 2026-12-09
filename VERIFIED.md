@@ -18,7 +18,11 @@ not modelled: [`tests/test_convert_worker.py`](tests/test_convert_worker.py) che
 the record once, asks the rule after every attempt with the outcomes so far, and writes and deletes
 the record on the decision's record action rather than its verdict
 (`test_the_driver_asks_the_rule_after_every_attempt_and_obeys_it` and the two record-action tests),
-and checks the record's reads and writes. A cached conversion reaches the rule as the first
+and checks the record's reads and writes. A LaTeX source of several files is converted in rounds,
+each round's set its own key: the driver reads that set's record before the round, records a fault
+against the set it faulted on, and settles a set's record as an `ok` attempt when its round goes
+through, so the rule decides each set's attempts as it decides one file's
+([`tests/test_latex_set.py`](tests/test_latex_set.py)). A cached conversion reaches the rule as the first
 attempt with the outcome `ok`, so the model covers it unchanged; a blocked file is refused before
 the cache is read. The cache itself is checked by tests, not modelled, and so is `forget`'s removal
 of the file's cache entries and quarantine record:

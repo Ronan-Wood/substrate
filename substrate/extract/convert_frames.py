@@ -35,7 +35,9 @@ into dicts: measured in the engine over a real pipe, about 200 MiB for 64 MiB of
 | engine → worker | `bye` | — |
 
 An item line holds `label`, `page`, `lang`, `height`, `left`, `layer` and `text_bytes`. A note line
-holds `kind`, `macro`, `command`, `line`, `name` and `read`.
+holds `kind`, `macro`, `command`, `line`, `name`, `read`, `file` (the included file it is in, or
+null for the source itself), `target` (the path docling reads for it, under the source's folder)
+and `why` (docling's reason for not reading it, or null).
 """
 
 from __future__ import annotations
@@ -53,6 +55,8 @@ MAX_ITEMS = 200_000
 # Characters. Escaped as JSON, one can take six bytes, so a sentence always fits its line.
 MAX_SENTENCE = 8 * 1024
 MAX_SHORT = 256
+# A path, as `convert` and `extract_pdf` requests carry one.
+MAX_PATH = 4096
 # The notes of one conversion. Past them the worker refuses the source rather than drop any.
 MAX_NOTES = 1_000
 MAX_NOTES_BYTES = 4 * 1024 * 1024
@@ -107,8 +111,9 @@ _ID = {"id": lambda v: _count(v, 1, 2**31)}
 
 SCHEMAS = {
     "hello": {"docling": _optional(lambda v: _text(v, MAX_SHORT))},
-    "convert": {**_ID, "format": lambda v: _text(v, MAX_SHORT), "path": lambda v: _text(v, 4096)},
-    "extract_pdf": {**_ID, "path": lambda v: _text(v, 4096), "first": lambda v: _count(v, 1),
+    "convert": {**_ID, "format": lambda v: _text(v, MAX_SHORT),
+                "path": lambda v: _text(v, MAX_PATH)},
+    "extract_pdf": {**_ID, "path": lambda v: _text(v, MAX_PATH), "first": lambda v: _count(v, 1),
                     "last": lambda v: _count(v, 1)},
     "converted": {**_ID, "bytes": lambda v: _count(v, 0, MAX_MARKDOWN), "pages": _optional(_count),
                   "status": lambda v: _text(v, MAX_SHORT), "seconds": _number,
@@ -139,6 +144,9 @@ NOTE = {
     "line": _optional(lambda v: _count(v, 1, MAX_MARKDOWN + 1)),
     "name": _optional(lambda v: _text(v, MAX_SHORT)),
     "read": lambda v: type(v) is bool,
+    "file": _optional(lambda v: _text(v, MAX_PATH)),
+    "target": _optional(lambda v: _text(v, MAX_PATH)),
+    "why": _optional(lambda v: _text(v, MAX_SHORT)),
 }
 
 

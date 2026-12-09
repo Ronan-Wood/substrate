@@ -580,8 +580,11 @@ def test_latex_is_never_cached(monkeypatch, fast, keyed, tmp_path) -> None:
     store = tmp_path / "store"
     src = tmp_path / "main.tex"
     src.write_text("harbour meadow culvert\n", "utf-8")
+    from substrate.extract import snapshot
+
     for _ in range(2):
-        assert "convert_cache" not in _ingest(src, store).stats
+        with snapshot.snapshot(src) as snap:
+            assert "convert_cache" not in _ingest(snap.path, store, snap=snap).stats
     assert len(spawned) == 2 and not (store / "convert" / "cache").exists()
 
 
