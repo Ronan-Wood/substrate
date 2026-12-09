@@ -416,7 +416,7 @@ def _ingest_converted(args: argparse.Namespace, src: Path, spec, models: Path | 
         conv = convert.to_markdown(snap.path, spec, models=models, quarantine=blobs.root,
                                    retry_quarantined=getattr(args, "retry_quarantined", False),
                                    checksum=snap.checksum,
-                                   reconvert=getattr(args, "reconvert", False))
+                                   reconvert=getattr(args, "reconvert", False), snap=snap)
     except convert.ConversionRefused as e:
         print(f"\nFATAL (conversion): {e}", file=sys.stderr)
         return 3

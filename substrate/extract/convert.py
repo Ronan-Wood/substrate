@@ -231,7 +231,8 @@ _CONVERTED = (
                "AsciiDoc. No probe: its markup and its content share a token space."),
     FormatSpec("latex", (".tex", ".latex"), "docling", "latex", False, None,
                "LaTeX source of one file: one whose body \\input s or \\include s another is "
-               "refused, and so is one whose body uses \\subfile, \\import or a command like "
+               "refused, after the files it includes are read, naming them or each it may not "
+               "read; and so is one whose body uses \\subfile, \\import or a command like "
                "them. Figures, a .bib or .bbl bibliography and an include at the top of the "
                "preamble are not read; one in a preamble command's argument, such as \\title, is "
                "refused, as the body's are. No probe, for the same reason as AsciiDoc — "
@@ -603,10 +604,11 @@ def docling_version() -> str:
 
 def to_markdown(src: Path, spec: FormatSpec, *, models: Path | None = None, log=print,
                 quarantine=None, retry_quarantined: bool = False, checksum: str,
-                reconvert: bool = False) -> Conversion:
+                reconvert: bool = False, snap=None) -> Conversion:
     """Convert one non-PDF, non-markdown source to markdown. Raises ConversionRefused.
 
-    `src` is the ingest's private copy (`snapshot`) and `checksum` its checksum.
+    `src` is the ingest's private copy (`snapshot`) and `checksum` its checksum. A LaTeX source
+    needs `snap`, that copy's `snapshot.Snapshot`: the files it includes are copied beside it.
 
     `models` is the operator's checked docling models folder (`paths.models_folder`), or None. A format
     that uses models is read by Apple's on-device recognizer without one and by docling with one; every
@@ -634,27 +636,62 @@ def to_markdown(src: Path, spec: FormatSpec, *, models: Path | None = None, log=
         return conv
     need_extra(spec)
     if spec.token == "latex":
+        if snap is None:
+            raise ValueError("a LaTeX source is converted from its snapshot, whose folder the "
+                             "files it includes are copied into")
         refuse_oversized_latex(real, size)
 
     from substrate.extract import worker_client
 
     log(f"converting: {src.name}  format={spec.token}"
         + ("  (OCR — first run loads models)" if spec.uses_models else ""))
-    # A LaTeX source is walked before docling parses it, each in its own time: the deadline takes
-    # the walk's too, so a slow walk is refused by name, not killed as a hang.
-    budget = worker_client.convert_deadline(size) + (
-        LATEX_WALK_SECONDS if spec.token == "latex" else 0)
+    # A LaTeX source and the files docling read for it are walked, before and after docling
+    # parses them, each in its own time: the deadline takes the walks' too, so a slow walk is
+    # refused by name, not killed as a hang.
+    def deadline(size: int) -> int:
+        return worker_client.convert_deadline(size) + (
+            2 * LATEX_WALK_SECONDS if spec.token == "latex" else 0)
 
-    def work(worker):
-        return worker.request({"type": "convert", "format": spec.token, "path": str(real)}, budget,
-                              ("converted", "refused", "needs_extra", "unsupported"))
+    expect = ("converted", "refused", "needs_extra", "unsupported")
+    if spec.token == "latex":
+        # Converted in rounds: each copies into the private copy the files the last one tried and
+        # did not read, and the set read so far keys the quarantine (`latex_set`).
+        from substrate.extract import latex_set
+
+        latex = latex_set.LatexSet(snap)
+        budget = deadline(LATEX_MAX_BYTES) * latex_set.MAX_ROUNDS
+
+        def work(worker, check):
+            for _ in range(latex_set.MAX_ROUNDS):
+                check(latex.identity())
+                reply = worker.request({"type": "convert", "format": spec.token,
+                                        "path": str(real)}, deadline(latex.size), expect)
+                if reply["type"] != "converted" or not latex.grow(reply["notes"]):
+                    return reply
+            # Answered as the worker answers a refusal, so the quarantine driver settles the
+            # set's record as it would for any refusal.
+            return {"type": "refused", "reason": f"it still names new files after "
+                                                 f"{latex_set.MAX_ROUNDS} rounds of reading, past "
+                                                 "the depth docling follows"}
+    else:
+        latex = None
+        budget = deadline(size)
+
+        def work(worker):
+            return worker.request({"type": "convert", "format": spec.token, "path": str(real)},
+                                  budget, expect)
 
     def accept(reply, docling):
         md = reply["markdown"]
         # A LaTeX source's includes are decided before the gates: a root that only includes its
         # chapters converts, in the private copy, to no words, and the refusal it is owed names its
         # includes and says to flatten it, not that the output was empty.
-        warnings = latex_verdict(reply["notes"], src.name) if spec.token == "latex" else []
+        warnings = []
+        if latex is not None:
+            if latex.members:
+                log(f"reading   : {1 + len(latex.members)} files: {printable(src.name)}, "
+                    + ", ".join(printable(f) for f in sorted(latex.members)))
+            warnings = latex_verdict(reply["notes"], src.name, latex)
         cov, missing, probe = verify_conversion(real, spec, md)
         stats = {
             "converted_chars": len(md),
@@ -689,7 +726,7 @@ def to_markdown(src: Path, spec: FormatSpec, *, models: Path | None = None, log=
                           work=work, accept=accept, quarantine=quarantine,
                           retry_quarantined=retry_quarantined, log=log,
                           cache=convert_cache.cacheable(spec),
-                          reconvert=reconvert)
+                          reconvert=reconvert, rounds=latex is not None)
 
 
 # A LaTeX source is read whole by the worker's walk, so it is held to the bound the markdown made of
@@ -721,30 +758,25 @@ def refuse_oversized_latex(src: Path, size: int) -> None:
             f"({LATEX_MAX_BYTES / 2**20:g} MiB) a LaTeX source may be.")
 
 
-def latex_verdict(notes: list[dict], name: str) -> list[str]:
+def latex_verdict(notes: list[dict], name: str, latex) -> list[str]:
     """What the worker saw in a LaTeX source, decided: raises ConversionRefused (exit 3) for an
-    include in the body, wherever docling would or would not read it, and for a command on
-    `LATEX_REFUSED_COMMANDS`; returns a warning for each command on `LATEX_WARNED_COMMANDS` and
-    each include at the top of the preamble, neither of which docling reads. A command the engine
-    does not know is refused: the worker and the engine come from one tree, so it is never
-    expected."""
+    include in the body that docling did not read from the set (`latex`, a `latex_set.LatexSet`),
+    wherever docling would or would not read it, and for a command on `LATEX_REFUSED_COMMANDS`;
+    returns a warning for each command on `LATEX_WARNED_COMMANDS` and each include at the top of
+    the preamble, neither of which docling reads. A command the engine does not know is refused:
+    the worker and the engine come from one tree, so it is never expected. A set of several files,
+    all read, is refused too, naming them: storing one is not built yet (#125)."""
     def at(note) -> str:
-        where = f"line {note['line']}" if note["line"] is not None else "an included file"
+        where = (f"line {note['line']}" if note["line"] is not None else "a line docling made")
+        if note.get("file") is not None:
+            where = f"{printable(note['file'])} {where}"
         return f"{where}, {printable(note['command'])}"
 
-    includes = [n for n in notes if n["kind"] == "include"]
-    refused = [n for n in notes
-               if n["kind"] == "command" and n["macro"] not in LATEX_WARNED_COMMANDS]
-    shown = []
-    for n in includes:
-        if not n["name"]:
-            shown.append(f"{at(n)} (docling does not read an include there)")
-        elif n["read"]:
-            shown.append(f"{at(n)} (docling reads it as {printable(n['name'])})")
-        else:
-            shown.append(f"{at(n)} (docling names it {printable(n['name'])} and reads nothing)")
+    shown = [f"{at(n)} ({printable(latex.why_not(n))})" for n in notes
+             if n["kind"] == "include" and not latex.read(n)]
     shown += [f"{at(n)} (docling does not read \\{printable(n['macro'])}, so that text would be "
-              "missing)" for n in refused]
+              "missing)" for n in notes
+              if n["kind"] == "command" and n["macro"] not in LATEX_WARNED_COMMANDS]
     if shown:
         more = len(shown) - _LATEX_LISTED
         raise ConversionRefused(
@@ -752,6 +784,15 @@ def latex_verdict(notes: list[dict], name: str) -> list[str]:
             + (f"; and {more} more" if more > 0 else "")
             + ". A LaTeX source of several files is not supported yet. Flatten it into one file "
               "(latexpand does this) and ingest that.")
+    if latex.members:
+        files = sorted(latex.members)
+        raise ConversionRefused(
+            f"latex: {printable(name)} reads {len(files)} other file"
+            f"{'' if len(files) == 1 else 's'}, all of which it may: "
+            + ", ".join(printable(f) for f in files[:_LATEX_LISTED])
+            + (f", and {len(files) - _LATEX_LISTED} more" if len(files) > _LATEX_LISTED else "")
+            + ". A LaTeX source of several files is read but not stored yet. Flatten it into one "
+              "file (latexpand does this) and ingest that.")
     warnings = []
     for n in _latex_omitted(notes):
         if n["kind"] == "preamble":
@@ -789,7 +830,7 @@ _SAID = {"hang": "hung", "crash": "crashed", "protocol": "answered with frames i
 
 def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path | None,
                    budget: int, work, accept, quarantine, retry_quarantined: bool, log,
-                   cache: bool = False, reconvert: bool = False):
+                   cache: bool = False, reconvert: bool = False, rounds: bool = False):
     """Run `work(worker)` in a fresh worker until `conversion_quarantine.quarantine_decision`
     stops: once, and once more after a fault. `work` returns the worker's reply; for a
     `converted` or `items` reply, `accept(reply, docling_version)` runs the gates here, may raise
@@ -801,7 +842,15 @@ def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path |
     (`convert_cache`) for the first attempt and gated here as a worker's would be: a hit is that
     attempt's `ok`, and no worker starts. One that cannot be trusted or fails its gate is
     discarded, and a worker converts. `reconvert` skips the read. A worker's accepted conversion
-    is kept either way. A blocked file is refused before the cache is read."""
+    is kept either way. A blocked file is refused before the cache is read.
+
+    With `rounds`, `work(worker, check)` converts a document of several files in rounds in one
+    worker (`latex_set`), and calls `check(key)` before each with the checksum of the set that
+    round converts. The quarantine record is that set's: a round of a set already quarantined is
+    blocked before it runs, a fault is recorded against the set it faulted on, and a set's round
+    that went through settles its record as an `ok` attempt does. So the rule decides each set's
+    attempts exactly as it decides one file's, and its Lean model is unchanged; only which record
+    it reads moves on with the set."""
     from substrate.extract import conversion_quarantine as q
     from substrate.extract import convert_frames as frames
     from substrate.extract import worker_client
@@ -818,10 +867,27 @@ def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path |
         else:
             record = q.read(store, checksum)
     state = q.state(record, fmt=spec.token, models=models is not None, docling=docling)
+    key = checksum
     entry = None
     outcomes: list[str] = []
     faults: list[worker_client.WorkerFault] = []
     result = None
+
+    def check(new: str) -> None:
+        """Before a round of the set `new`: that set's record decides it, as one file's does."""
+        nonlocal key, record, state, outcomes, faults
+        if new == key:
+            return
+        settled = q.quarantine_decision([*outcomes, "ok"], state, retry_quarantined)
+        if settled.record == "delete" and store is not None:
+            with contextlib.suppress(OSError):
+                q.remove(store, key)
+        key, outcomes, faults = new, [], []
+        record = q.read(store, key) if store is not None else None
+        state = q.state(record, fmt=spec.token, models=models is not None, docling=docling)
+        if q.quarantine_decision([], state, retry_quarantined).verdict == "blocked":
+            raise _blocked(src, record)
+
     try:
         with worker_client.interruptible():
             while True:
@@ -829,15 +895,12 @@ def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path |
                 if decision.record == "delete" and store is not None:
                     # A record that cannot be removed only means the next ingest asks again.
                     with contextlib.suppress(OSError):
-                        q.remove(store, checksum)
+                        q.remove(store, key)
                 note = ""
                 if decision.record == "write":
-                    note = _record(q, store, unusable, checksum, spec, models, docling, faults)
+                    note = _record(q, store, unusable, key, spec, models, docling, faults)
                 if decision.verdict == "blocked":
-                    raise Quarantined(
-                        f"{src.name} is quarantined: the converter "
-                        f"{', then '.join(_SAID[f] for f in record['faults'])} on it "
-                        f"({record['at']}). `substrate ingest --retry-quarantined` tries it again.")
+                    raise _blocked(src, record)
                 if decision.verdict == "quarantined":
                     tail = printable(faults[-1].stderr).strip()[-2000:]
                     raise Quarantined(
@@ -868,7 +931,7 @@ def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path |
                             raise worker_client.WorkerUnavailable(
                                 f"the conversion worker runs docling "
                                 f"{printable(str(hello['docling']))}, not the engine's {docling}")
-                        reply = work(w)
+                        reply = work(w, check) if rounds else work(w)
                         w.finish()
                 except frames.FrameError as e:
                     # A request this engine cannot put into a frame (a file name that is not
@@ -896,6 +959,13 @@ def through_worker(src: Path, spec: FormatSpec, *, checksum: str, models: Path |
                 outcomes.append(reply["type"])
     except KeyboardInterrupt:
         raise worker_client.Interrupted(signal.SIGINT) from None
+
+
+def _blocked(src: Path, record: dict) -> Quarantined:
+    return Quarantined(
+        f"{src.name} is quarantined: the converter "
+        f"{', then '.join(_SAID[f] for f in record['faults'])} on it "
+        f"({record['at']}). `substrate ingest --retry-quarantined` tries it again.")
 
 
 def _entry(store, checksum, spec, models: bool, log):

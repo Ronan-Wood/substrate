@@ -778,8 +778,12 @@ def test_opting_in_to_the_round_trips_needs_docling() -> None:
 def _roundtrip(src: Path, *expect: str) -> convert.Conversion:
     """Convert `src` with docling and check the reading: each expected string is in the markdown,
     and a format with a raw-text probe was measured whole."""
+    from substrate.extract import snapshot
+
     spec = convert.spec_for(src)
-    conv = convert.to_markdown(src, spec, log=lambda *_: None, checksum=sha256_file(src))
+    with snapshot.snapshot(src) as snap:
+        conv = convert.to_markdown(snap.path, spec, log=lambda *_: None, checksum=snap.checksum,
+                                   snap=snap)
     for text in expect:
         assert text in conv.markdown, (spec.token, text, conv.markdown)
     assert conv.stats["docling_status"].endswith("SUCCESS"), conv.stats

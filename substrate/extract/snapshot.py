@@ -67,6 +67,7 @@ class Snapshot:
     mtime_ns: int
     dev: int            # of the file the descriptor opened
     ino: int
+    real: Path          # the path that was opened: `source` with its links resolved
 
     def moved_on(self) -> bool:
         """Whether the file at `source` looks different now from when it was read: another size or
@@ -230,22 +231,24 @@ def _unreadable(name: str, e: OSError) -> SourceUnreadable:
     return SourceUnreadable(f"{name} could not be read: {e.strerror or e}.")
 
 
-def _opened(src: Path) -> tuple[int, os.stat_result]:
-    """`src` resolved and opened once, non-blocking, as a regular file at the resolved path.
-    Raises SourceUnreadable."""
+def _opened(src: Path, real: Path | None = None, name: str | None = None
+            ) -> tuple[int, os.stat_result, Path]:
+    """`src` resolved (or `real`, already resolved) and opened once, non-blocking, as a regular
+    file at the resolved path. Raises SourceUnreadable, naming it `name` (`src`'s name)."""
+    name = src.name if name is None else name
     try:
-        real = src.resolve()
+        real = real if real is not None else src.resolve()
         fd = os.open(real, os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
     except OSError as e:
-        raise _unreadable(src.name, e) from None
+        raise _unreadable(name, e) from None
     try:
         at = _opened_at(fd)
         if at is not None and at != str(real):
-            raise SourceUnreadable(f"{src.name} moved while it was being opened; ingest it again "
+            raise SourceUnreadable(f"{name} moved while it was being opened; ingest it again "
                                    "once nothing is moving it.")
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise SourceUnreadable(f"{src.name} is not a regular file.")
+            raise SourceUnreadable(f"{name} is not a regular file.")
         # Non-blocking was for the open alone: a network or file-provider read may otherwise
         # answer EAGAIN for an ordinary file.
         fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~os.O_NONBLOCK)
@@ -253,8 +256,8 @@ def _opened(src: Path) -> tuple[int, os.stat_result]:
         _close_quietly(fd)
         if isinstance(e, SourceUnreadable):
             raise
-        raise _unreadable(src.name, e) from None
-    return fd, st
+        raise _unreadable(name, e) from None
+    return fd, st, real
 
 
 def _close_quietly(fd: int) -> None:
@@ -331,7 +334,7 @@ def snapshot(src: Path) -> Iterator[Snapshot]:
 
 def _taken(src: Path, stack: contextlib.ExitStack) -> Snapshot:
     """The snapshot of `src`, its folder's removal on `stack`."""
-    fd, st = _opened(src)
+    fd, st, real = _opened(src)
     try:
         try:
             tmp = Path(tempfile.gettempdir())
@@ -341,16 +344,61 @@ def _taken(src: Path, stack: contextlib.ExitStack) -> Snapshot:
         root = _private_root(tmp)
         _sweep(root)
         dest = _folder(root, stack, src.name) / _COPY / src.name
-        checksum = _written(fd, st.st_size, dest, src.name)
-        # A write in place while the copy was made leaves the size alone but not the time, and
-        # the copy may then hold bytes the file never held at once.
-        try:
-            after = os.fstat(fd)
-        except OSError as e:
-            raise _unreadable(src.name, e) from None
-        if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
-            raise SourceUnreadable(f"{src.name} was written to while it was being read; "
-                                   "ingest it again once nothing is writing to it.")
+        return _copied(fd, st, src, real, dest, src.name)
     finally:
         _close_quietly(fd)
-    return Snapshot(dest, checksum, src, st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino)
+
+
+def _copied(fd: int, st: os.stat_result, src: Path, real: Path, dest: Path, name: str) -> Snapshot:
+    """`fd`, opened from `real`, copied to `dest` and hashed: the one read of that file."""
+    checksum = _written(fd, st.st_size, dest, name)
+    # A write in place while the copy was made leaves the size alone but not the time, and the
+    # copy may then hold bytes the file never held at once.
+    try:
+        after = os.fstat(fd)
+    except OSError as e:
+        raise _unreadable(name, e) from None
+    if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+        raise SourceUnreadable(f"{name} was written to while it was being read; ingest it again "
+                               "once nothing is writing to it.")
+    return Snapshot(dest, checksum, src, st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino, real)
+
+
+class TooLarge(Exception):
+    """A member larger, as opened, than the room its document has left."""
+
+
+def member(snap: Snapshot, rel: str, real: Path, room: int) -> Snapshot:
+    """Another file of the same document copied beside the snapshot's, at `rel` under its copy
+    folder, by the same single read: opened at `real` (already resolved, and checked by the caller
+    to lie in the source's folder), non-blocking, regular only, hashed as it is copied, 0400 in
+    0700 folders. Raises SourceUnreadable, CopyFailed, TooLarge when the file as opened is over
+    `room` bytes, or FileExistsError when `rel` is taken in the copy, which a file system that
+    folds case or Unicode can make of another name."""
+    dest = snap.path.parent / rel
+    for folder in reversed(dest.parents):
+        if folder == snap.path.parent or not folder.is_relative_to(snap.path.parent):
+            continue
+        try:
+            folder.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        except OSError as e:
+            raise _copy_failed(rel, e) from None
+    fd, st, _ = _opened(Path(rel), real, rel)
+    try:
+        if st.st_size > room:
+            raise TooLarge(rel)
+        # Any entry, a dangling link too, so whatever stands at `dest` after a failure below is
+        # this copy's own to remove.
+        if os.path.lexists(dest):
+            raise FileExistsError(rel)
+        try:
+            return _copied(fd, st, real, real, dest, rel)
+        except BaseException:
+            # Never a part-copy in the copy, for docling to read in the next round.
+            with contextlib.suppress(OSError):
+                dest.unlink()
+            raise
+    finally:
+        _close_quietly(fd)
