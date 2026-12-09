@@ -1,6 +1,6 @@
 """The conversion worker, from the engine's side: start it, bound it, distrust it, kill it.
 
-Nothing here needs docling. The workers are small scripts that speak `convert/1` badly in one
+Nothing here needs docling. The workers are small scripts that speak `convert/2` badly in one
 specific way each, started through the same `Worker` the engine uses (`worker_client._command` is
 the one seam, replaced per test, never an environment variable). The real worker is started where
 the question is how it is launched, and it needs only the engine's own modules for that.
@@ -36,21 +36,22 @@ PRELUDE = textwrap.dedent('''
     def raw(data):
         sys.stdout.buffer.write(data); sys.stdout.buffer.flush()
     def hello():
-        send({"v": 1, "type": "hello", "docling": "9.9"})
+        send({"v": 2, "type": "hello", "docling": "9.9"})
     def request():
         line = sys.stdin.buffer.readline()
         return json.loads(line) if line else None
-    def converted(req, markdown="harbour meadow culvert"):
+    def converted(req, markdown="harbour meadow culvert", notes=()):
         data = markdown.encode()
-        send({"v": 1, "type": "converted", "id": req["id"], "bytes": len(data), "pages": 1,
-              "status": "SUCCESS", "seconds": 0.1})
-        raw(data)
+        tail = b"".join((json.dumps(n) + "\\n").encode() for n in notes)
+        send({"v": 2, "type": "converted", "id": req["id"], "bytes": len(data), "pages": 1,
+              "status": "SUCCESS", "seconds": 0.1, "notes": len(notes), "notes_bytes": len(tail)})
+        raw(data + tail)
     def items(req, records, count=None):
         payload = b"".join(
             (json.dumps({**{k: v for k, v in r.items() if k != "text"},
                          "text_bytes": len(r["text"].encode())}) + "\\n").encode() + r["text"].encode()
             for r in records)
-        send({"v": 1, "type": "items", "id": req["id"],
+        send({"v": 2, "type": "items", "id": req["id"],
               "count": len(records) if count is None else count, "bytes": len(payload)})
         raw(payload)
     def bye():
@@ -135,8 +136,8 @@ def _convert(src: Path, **kw) -> convert.Conversion:
 
 # ---------------------------------------------------------------- frames
 
-GOOD = {"v": 1, "type": "converted", "id": 1, "bytes": 1, "pages": None, "status": "SUCCESS",
-        "seconds": 0.5}
+GOOD = {"v": 2, "type": "converted", "id": 1, "bytes": 1, "pages": None, "status": "SUCCESS",
+        "seconds": 0.5, "notes": 0, "notes_bytes": 0}
 ITEM = {"label": "text", "text": "t", "page": 1, "lang": None, "height": 1.5, "left": 2,
         "layer": "BODY"}
 
@@ -145,7 +146,7 @@ ITEM = {"label": "text", "text": "t", "page": 1, "lang": None, "height": 1.5, "l
     (b"not json", "not a JSON line"),
     (b"\xff\xfe", "not a JSON line"),
     (b"[1, 2]", "a JSON object"),
-    (json.dumps({**GOOD, "v": 2}).encode(), "protocol version"),
+    (json.dumps({**GOOD, "v": 1}).encode(), "protocol version"),
     (json.dumps({**GOOD, "v": True}).encode(), "protocol version"),
     (json.dumps({**GOOD, "type": "pickle"}).encode(), "unknown frame type"),
     (json.dumps({**GOOD, "extra": 1}).encode(), "1 unknown key"),
@@ -154,17 +155,17 @@ ITEM = {"label": "text", "text": "t", "page": 1, "lang": None, "height": 1.5, "l
     (json.dumps({**GOOD, "id": True}).encode(), "out of bounds"),
     (json.dumps({**GOOD, "pages": -1}).encode(), "out of bounds"),
     (json.dumps({**GOOD, "bytes": frames.MAX_MARKDOWN + 1}).encode(), "out of bounds"),
-    (json.dumps({"v": 1, "type": "items", "id": 1, "count": frames.MAX_ITEMS + 1, "bytes": 0})
+    (json.dumps({"v": 2, "type": "items", "id": 1, "count": frames.MAX_ITEMS + 1, "bytes": 0})
      .encode(), "out of bounds"),
-    (json.dumps({"v": 1, "type": "items", "id": 1, "count": 1,
+    (json.dumps({"v": 2, "type": "items", "id": 1, "count": 1,
                  "bytes": frames.MAX_ITEMS_BYTES + 1}).encode(), "out of bounds"),
-    (b'{"v": 1, "type": "converted", "id": 1, "id": 2, "bytes": 0, "pages": null, '
-     b'"status": "S", "seconds": 0}', "appears twice"),
-    (b'{"v": 1, "type": "converted", "id": 1, "bytes": 0, "pages": null, "status": "S", '
-     b'"seconds": NaN}', "not a number"),
-    (b'{"v": 1, "type": "converted", "id": 1, "bytes": 0, "pages": null, "status": "S", '
-     b'"seconds": Infinity}', "not a number"),
-    (json.dumps({"v": 1, "type": "refused", "id": 1, "reason": "x" * (frames.MAX_SENTENCE + 1)})
+    (b'{"v": 2, "type": "converted", "id": 1, "id": 2, "bytes": 0, "pages": null, '
+     b'"status": "S", "seconds": 0, "notes": 0, "notes_bytes": 0}', "appears twice"),
+    (b'{"v": 2, "type": "converted", "id": 1, "bytes": 0, "pages": null, "status": "S", '
+     b'"seconds": NaN, "notes": 0, "notes_bytes": 0}', "not a number"),
+    (b'{"v": 2, "type": "converted", "id": 1, "bytes": 0, "pages": null, "status": "S", '
+     b'"seconds": Infinity, "notes": 0, "notes_bytes": 0}', "not a number"),
+    (json.dumps({"v": 2, "type": "refused", "id": 1, "reason": "x" * (frames.MAX_SENTENCE + 1)})
      .encode(), "out of bounds"),
 ])
 def test_a_frame_that_cannot_be_trusted_is_refused(line, why) -> None:
@@ -174,19 +175,19 @@ def test_a_frame_that_cannot_be_trusted_is_refused(line, why) -> None:
 
 def test_a_line_over_the_bound_is_refused_both_ways() -> None:
     with pytest.raises(frames.FrameError, match="over the 65536-byte bound"):
-        frames.encode({"v": 1, "type": "refused", "id": 1, "reason": "x" * frames.MAX_LINE})
+        frames.encode({"v": 2, "type": "refused", "id": 1, "reason": "x" * frames.MAX_LINE})
     with pytest.raises(frames.FrameError, match="over the 65536-byte bound"):
         frames.decode(b"x" * frames.MAX_LINE)
 
 
 def test_every_frame_type_round_trips() -> None:
-    for frame in ({"v": 1, "type": "hello", "docling": None},
-                  {"v": 1, "type": "convert", "id": 3, "format": "docx", "path": "/x"},
-                  {"v": 1, "type": "extract_pdf", "id": 3, "path": "/x", "first": 1, "last": 9},
-                  {"v": 1, "type": "refused", "id": 3, "reason": "r"},
-                  {"v": 1, "type": "needs_extra", "id": 3, "error": "e"},
-                  {"v": 1, "type": "unsupported", "id": 3, "error": "e"},
-                  {"v": 1, "type": "bye"}):
+    for frame in ({"v": 2, "type": "hello", "docling": None},
+                  {"v": 2, "type": "convert", "id": 3, "format": "docx", "path": "/x"},
+                  {"v": 2, "type": "extract_pdf", "id": 3, "path": "/x", "first": 1, "last": 9},
+                  {"v": 2, "type": "refused", "id": 3, "reason": "r"},
+                  {"v": 2, "type": "needs_extra", "id": 3, "error": "e"},
+                  {"v": 2, "type": "unsupported", "id": 3, "error": "e"},
+                  {"v": 2, "type": "bye"}):
         assert frames.decode(frames.encode(frame).rstrip(b"\n")) == frame
     data = frames.encode_converted(4, "harbour é", pages=2, status="SUCCESS", seconds=0.5)
     header, payload = data.split(b"\n", 1)
@@ -396,11 +397,11 @@ def _ask(w: worker_client.Worker) -> dict:
     ("hello(); request(); raw(b'{\"v\": 1, \"type\": \"conv'); os._exit(1)", "crash",
      "exited with status 1"),
     ("hello(); request(); raw(b'garbage\\n'); time.sleep(60)", "protocol", "could not trust"),
-    ("hello(); r = request(); send({'v': 2, 'type': 'refused', 'id': r['id'], 'reason': 'x'})",
+    ("hello(); r = request(); send({'v': 1, 'type': 'refused', 'id': r['id'], 'reason': 'x'})",
      "protocol", "protocol version"),
-    ("hello(); r = request(); send({'v': 1, 'type': 'refused', 'id': r['id'] + 1, 'reason': 'x'})",
+    ("hello(); r = request(); send({'v': 2, 'type': 'refused', 'id': r['id'] + 1, 'reason': 'x'})",
      "protocol", "for request 2"),
-    ("hello(); r = request(); send({'v': 1, 'type': 'needs_extra', 'id': r['id'], 'error': 'x'})",
+    ("hello(); r = request(); send({'v': 2, 'type': 'needs_extra', 'id': r['id'], 'error': 'x'})",
      "protocol", "with a needs_extra frame"),
 ])
 def test_a_misbehaving_worker_is_a_named_fault_and_its_group_dies(monkeypatch, fast, script, kind,
@@ -546,11 +547,11 @@ def test_another_converters_record_does_not_block(monkeypatch, fast, tmp_path) -
 
 
 @pytest.mark.parametrize(("reply", "raises"), [
-    ("send({'v': 1, 'type': 'refused', 'id': r['id'], 'reason': 'docling said no'})",
+    ("send({'v': 2, 'type': 'refused', 'id': r['id'], 'reason': 'docling said no'})",
      convert.ConversionRefused),
-    ("send({'v': 1, 'type': 'needs_extra', 'id': r['id'], 'error': 'No module named ocrmac'})",
+    ("send({'v': 2, 'type': 'needs_extra', 'id': r['id'], 'error': 'No module named ocrmac'})",
      convert.ConverterMissing),
-    ("send({'v': 1, 'type': 'unsupported', 'id': r['id'], 'error': 'not a valid InputFormat'})",
+    ("send({'v': 2, 'type': 'unsupported', 'id': r['id'], 'error': 'not a valid InputFormat'})",
      convert.ConverterUnsupported),
 ])
 def test_docling_s_own_answer_is_never_retried(monkeypatch, fast, tmp_path, reply, raises) -> None:
@@ -881,7 +882,7 @@ def test_a_worker_that_fails_before_hello_is_the_engine_s_problem_not_the_file_s
     so it is exit 2, never a retry, never a record. An engine bug in the worker's imports would
     otherwise quarantine every file ingested."""
     for script in ("import nosuchmodule_engine", "time.sleep(60)",
-                   "send({'v': 1, 'type': 'bye'}); time.sleep(60)"):
+                   "send({'v': 2, 'type': 'bye'}); time.sleep(60)"):
         spawned = _fake(monkeypatch, script)
         with pytest.raises(worker_client.WorkerUnavailable, match="before it was given the file|"
                                                                   "not hello"):
@@ -967,7 +968,7 @@ def test_the_engine_does_not_close_stderr_under_its_reader(monkeypatch, fast, tm
 
 def test_a_frame_error_quotes_the_worker_briefly() -> None:
     with pytest.raises(frames.FrameError) as e:
-        frames.decode(json.dumps({"v": 1, "type": "x" * 100_000}).encode())
+        frames.decode(json.dumps({"v": 2, "type": "x" * 100_000}).encode())
     assert len(str(e.value)) < 200
     with pytest.raises(frames.FrameError) as e:
         frames.decode(json.dumps({**GOOD, **{f"k{i}": 0 for i in range(5_000)}}).encode())
@@ -976,7 +977,7 @@ def test_a_frame_error_quotes_the_worker_briefly() -> None:
 
 def test_a_frame_with_a_lone_surrogate_is_refused() -> None:
     with pytest.raises(frames.FrameError):
-        frames.decode(b'{"v": 1, "type": "refused", "id": 1, "reason": "\\ud800"}')
+        frames.decode(b'{"v": 2, "type": "refused", "id": 1, "reason": "\\ud800"}')
 
 
 def test_a_document_of_too_many_items_is_refused(monkeypatch, fast, tmp_path) -> None:
@@ -1001,7 +1002,7 @@ def test_a_document_of_too_many_items_is_refused(monkeypatch, fast, tmp_path) ->
 def test_a_worker_s_words_reach_the_terminal_without_their_escapes(monkeypatch, fast,
                                                                   tmp_path) -> None:
     _fake(monkeypatch, "hello(); r = request(); sys.stderr.write('\\x1b]0;owned\\x07 died\\n'); "
-                       "send({'v': 1, 'type': 'refused', 'id': r['id'], "
+                       "send({'v': 2, 'type': 'refused', 'id': r['id'], "
                        "'reason': 'bad \\x1b]52;c;ZXZpbA==\\x07 member \\x9b2J'}); bye()")
     with pytest.raises(convert.ConversionRefused) as e:
         _convert(_source(tmp_path))
@@ -1015,7 +1016,7 @@ def test_a_worker_s_words_reach_the_terminal_without_their_escapes(monkeypatch, 
 
 def test_a_worker_running_another_docling_is_refused_before_it_gets_the_file(monkeypatch, fast,
                                                                             tmp_path) -> None:
-    spawned = _fake(monkeypatch, "send({'v': 1, 'type': 'hello', 'docling': None}); "
+    spawned = _fake(monkeypatch, "send({'v': 2, 'type': 'hello', 'docling': None}); "
                                  "converted(request()); bye()")
     with pytest.raises(worker_client.WorkerUnavailable, match="not the engine's 9.9"):
         _convert(_source(tmp_path), quarantine=lambda: tmp_path / "store")
@@ -1039,7 +1040,7 @@ def test_the_record_follows_the_decision_s_record_action(monkeypatch, fast, tmp_
 
 CRASH = "hello(); request(); sys.exit(1)"
 REFUSE = ("hello(); r = request(); "
-          "send({'v': 1, 'type': 'refused', 'id': r['id'], 'reason': 'no'}); bye()")
+          "send({'v': 2, 'type': 'refused', 'id': r['id'], 'reason': 'no'}); bye()")
 
 
 @pytest.mark.parametrize(("scripts", "docling", "retry", "outcomes"), [
@@ -1128,12 +1129,12 @@ def test_a_conversion_removes_a_record_only_when_the_decision_says_delete(monkey
 def test_the_worker_answers_an_unreturnable_conversion_with_a_refusal() -> None:
     from substrate.extract import worker
 
-    good = {"v": 1, "type": "converted", "id": 1, "markdown": "x", "pages": None,
-            "status": "SUCCESS", "seconds": 0.5}
+    good = {"v": 2, "type": "converted", "id": 1, "markdown": "x", "pages": None,
+            "status": "SUCCESS", "seconds": 0.5, "notes": []}
     for frame in ({**good, "markdown": "\ud800"}, {**good, "seconds": float("nan")},
                   {**good, "markdown": "x" * (frames.MAX_MARKDOWN + 1)},
-                  {"v": 1, "type": "items", "id": 1, "items": [{**ITEM, "height": 1e12}]},
-                  {"v": 1, "type": "items", "id": 1, "items": [{**ITEM, "text": "\udc80"}]}):
+                  {"v": 2, "type": "items", "id": 1, "items": [{**ITEM, "height": 1e12}]},
+                  {"v": 2, "type": "items", "id": 1, "items": [{**ITEM, "text": "\udc80"}]}):
         reply = frames.decode(worker.wire(frame).rstrip(b"\n"))
         assert reply["type"] == "refused" and reply["id"] == 1, reply
 
@@ -1232,16 +1233,19 @@ def test_the_docling_probe_imports_only_what_exists() -> None:
 # ---------------------------------------------------------------- the payloads, from a worker
 
 @pytest.mark.parametrize(("script", "said"), [
-    ("send({'v': 1, 'type': 'converted', 'id': r['id'], 'bytes': 100, 'pages': 1, "
-     "'status': 'S', 'seconds': 0}); raw(b'short'); os.close(1); time.sleep(60)",
+    ("send({'v': 2, 'type': 'converted', 'id': r['id'], 'bytes': 100, 'pages': 1, "
+     "'status': 'S', 'seconds': 0, 'notes': 0, 'notes_bytes': 0}); raw(b'short'); os.close(1); "
+     "time.sleep(60)",
      "ended after 5 of the 100 bytes"),
-    ("send({'v': 1, 'type': 'converted', 'id': r['id'], 'bytes': 2, 'pages': 1, "
-     "'status': 'S', 'seconds': 0}); raw(b'\\xff\\xfe'); bye()", "not UTF-8"),
-    ("send({'v': 1, 'type': 'converted', 'id': r['id'], 'bytes': 64 * 1024 * 1024 + 1, "
-     "'pages': 1, 'status': 'S', 'seconds': 0}); bye()", "out of bounds"),
+    ("send({'v': 2, 'type': 'converted', 'id': r['id'], 'bytes': 2, 'pages': 1, "
+     "'status': 'S', 'seconds': 0, 'notes': 0, 'notes_bytes': 0}); raw(b'\\xff\\xfe'); bye()",
+     "not UTF-8"),
+    ("send({'v': 2, 'type': 'converted', 'id': r['id'], 'bytes': 64 * 1024 * 1024 + 1, "
+     "'pages': 1, 'status': 'S', 'seconds': 0, 'notes': 0, 'notes_bytes': 0}); bye()",
+     "out of bounds"),
     ("items(r, [{'label': 'text', 'text': 'a', 'page': 1, 'lang': None, 'height': None, "
      "'left': None, 'layer': 'B'}], count=2); bye()", "does not end"),
-    ("send({'v': 1, 'type': 'items', 'id': r['id'], 'count': 1, 'bytes': 70000}); "
+    ("send({'v': 2, 'type': 'items', 'id': r['id'], 'count': 1, 'bytes': 70000}); "
      "raw(b'{' + b'x' * 69999); bye()", "does not end"),
 ])
 def test_a_payload_that_disagrees_with_its_header_is_a_protocol_fault(monkeypatch, fast, script,
@@ -1256,8 +1260,9 @@ def test_a_payload_that_disagrees_with_its_header_is_a_protocol_fault(monkeypatc
 
 
 def test_a_payload_longer_than_its_header_said_is_a_protocol_fault(monkeypatch, fast) -> None:
-    _fake(monkeypatch, "hello(); r = request(); send({'v': 1, 'type': 'converted', 'id': r['id'], "
-                       "'bytes': 2, 'pages': 1, 'status': 'S', 'seconds': 0}); raw(b'abEXTRA'); bye()")
+    _fake(monkeypatch, "hello(); r = request(); send({'v': 2, 'type': 'converted', 'id': r['id'], "
+                       "'bytes': 2, 'pages': 1, 'status': 'S', 'seconds': 0, 'notes': 0, "
+                       "'notes_bytes': 0}); raw(b'abEXTRA'); bye()")
     with pytest.raises(worker_client.WorkerFault, match="said more after its answer") as e, \
             _worker() as w:
         w.start()
@@ -1298,7 +1303,7 @@ def test_a_header_line_is_taken_up_to_exactly_the_bound(monkeypatch, fast, size,
     its newline arrives in a later write than the rest, as a pipe may deliver it."""
     _fake(monkeypatch, f"""
         hello(); r = request()
-        head = '{{"v":1,"type":"refused","id":%d,"reason":"' % r['id']
+        head = '{{"v":2,"type":"refused","id":%d,"reason":"' % r['id']
         pad = {size} - len(head) - len('"}}') - 1
         raw((head + 'x' * pad + '"}}').encode()); time.sleep(0.2); raw(b'\\n'); bye()
     """)
@@ -1326,8 +1331,9 @@ def test_a_reply_before_its_request_is_a_protocol_fault(monkeypatch, fast) -> No
     _fake(monkeypatch, """
         r = (hello(), request())[1]
         def frame(rid):
-            return (json.dumps({"v": 1, "type": "converted", "id": rid, "bytes": 2, "pages": 1,
-                                "status": "SUCCESS", "seconds": 0.1}) + "\\n").encode() + b"ab"
+            return (json.dumps({"v": 2, "type": "converted", "id": rid, "bytes": 2, "pages": 1,
+                                "status": "SUCCESS", "seconds": 0.1, "notes": 0,
+                                "notes_bytes": 0}) + "\\n").encode() + b"ab"
         raw(frame(r["id"]) + frame(r["id"] + 1)); bye()
     """)
     with pytest.raises(worker_client.WorkerFault, match="said more after its answer"), \
@@ -1363,7 +1369,7 @@ def test_a_request_the_engine_cannot_frame_is_a_refusal_not_a_fault(monkeypatch,
 def test_a_refusal_s_reason_always_fits_its_line() -> None:
     from substrate.extract import worker
 
-    reply = {"v": 1, "type": "refused", "id": 1, "reason": "\x01" * frames.MAX_SENTENCE}
+    reply = {"v": 2, "type": "refused", "id": 1, "reason": "\x01" * frames.MAX_SENTENCE}
     data = worker.wire(reply)
     assert frames.decode(data[:-1])["reason"] == reply["reason"]
 
@@ -1447,7 +1453,7 @@ def _pdf_worker(after_first: str = "", missing: str = "", before_bye: str = "") 
                 sys.exit(0)
             n += 1
             if not os.path.exists(r["path"]):
-                send({{"v": 1, "type": "refused", "id": r["id"],
+                send({{"v": 2, "type": "refused", "id": r["id"],
                       "reason": "docling could not read pages: no such file"}})
             else:
                 items(r, [{ITEM_LINE}])

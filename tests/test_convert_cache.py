@@ -168,7 +168,7 @@ _LOADED = textwrap.dedent('''
     worker.preload()
     worker.hello()
     for fmt, path in json.loads(sys.argv[3]):
-        reply = worker.convert_document({"v": 1, "id": 1, "type": "convert", "format": fmt,
+        reply = worker.convert_document({"v": 2, "id": 1, "type": "convert", "format": fmt,
                                          "path": path})
         assert reply["type"] == "converted", reply
         worker.wire(reply)
@@ -252,7 +252,7 @@ def test_the_markdown_of_a_cached_format_does_not_depend_on_the_file_s_name(tmp_
         worker.preload()
         out = {}
         for case, (fmt, path) in json.loads(sys.argv[2]).items():
-            reply = worker.convert_document({"v": 1, "id": 1, "type": "convert", "format": fmt,
+            reply = worker.convert_document({"v": 2, "id": 1, "type": "convert", "format": fmt,
                                              "path": path})
             out[case] = reply.get("markdown")
         print(json.dumps(out))
@@ -406,7 +406,7 @@ def test_reconvert_replaces_the_entry_and_a_failed_reconversion_keeps_it(monkeyp
     assert "again" in _ingest(src, store, reconvert=True).markdown
     entries = convert_cache.Entry(store, sha256_file(src), "asciidoc")
     assert "again" in entries.read()[0]["markdown"]
-    _fake(monkeypatch, "hello(); r = request(); send({'v': 1, 'type': 'refused', 'id': r['id'], "
+    _fake(monkeypatch, "hello(); r = request(); send({'v': 2, 'type': 'refused', 'id': r['id'], "
                        "'reason': 'no'}); bye()")
     with pytest.raises(convert.ConversionRefused):
         _ingest(src, store, reconvert=True)
@@ -765,7 +765,7 @@ def test_each_cached_format_reads_nothing_beside_its_source(tmp_path) -> None:
         out = {}
         for fmt, path in json.loads(sys.argv[3]).items():
             opened.clear()
-            reply = worker.convert_document({"v": 1, "id": 1, "type": "convert", "format": fmt,
+            reply = worker.convert_document({"v": 2, "id": 1, "type": "convert", "format": fmt,
                                              "path": path})
             out[fmt] = [reply["type"], sorted(set(opened))]
         # The control: a sibling opened by a relative name, from inside the folder, is seen.

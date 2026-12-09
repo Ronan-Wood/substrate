@@ -1,13 +1,16 @@
-"""`convert/1`: the frames the engine and its conversion worker exchange over stdio.
+"""`convert/2`: the frames the engine and its conversion worker exchange over stdio.
 
 Engine-internal (D5 of #25): nothing under `contract/` names them. The worker reads
 attacker-controlled documents, so the engine decodes what it sends as data and nothing more, and
 its memory is bounded by the framing rather than by counting what a parser builds.
 
 **Every JSON line is small**: at most `MAX_LINE` bytes with its `\\n`, an object with exact keys
-and types, no duplicate key, no NaN, `"v": 1` and a `type`; a request and its reply carry the same
+and types, no duplicate key, no NaN, `"v": 2` and a `type`; a request and its reply carry the same
 integer `id`. **Large data never travels as JSON.** A `converted` reply is a header line stating
-`bytes`, then exactly that many bytes of UTF-8 markdown. An `items` reply is a header stating
+`bytes`, `notes` and `notes_bytes`, then exactly `bytes` of UTF-8 markdown, then `notes` note lines
+filling exactly `notes_bytes`. A note is what the worker saw in a LaTeX source that the engine
+decides on (an include, a command docling does not follow); every other format sends none. An
+`items` reply is a header stating
 `count` and `bytes`, then `count` item records filling exactly `bytes`: each a small JSON line
 stating `text_bytes`, then that many bytes of UTF-8 text. Raw runs are decoded strictly, so a
 lone surrogate or any invalid UTF-8 is refused, with no escape processing at all.
@@ -25,20 +28,21 @@ into dicts: measured in the engine over a real pipe, about 200 MiB for 64 MiB of
 | worker → engine | `hello`: `docling` (version or null) | — |
 | engine → worker | `convert`: `id`, `format`, `path` | — |
 | engine → worker | `extract_pdf`: `id`, `path`, `first`, `last` | — |
-| worker → engine | `converted`: `id`, `bytes`, `pages`, `status`, `seconds` | `bytes` of markdown |
+| worker → engine | `converted`: `id`, `bytes`, `pages`, `status`, `seconds`, `notes`, `notes_bytes` | `bytes` of markdown, then `notes` note lines |
 | worker → engine | `items`: `id`, `count`, `bytes` | `count` × (item line + its text) |
 | worker → engine | `refused`: `id`, `reason` | — |
 | worker → engine | `needs_extra` / `unsupported`: `id`, `error` | — |
 | engine → worker | `bye` | — |
 
-An item line holds `label`, `page`, `lang`, `height`, `left`, `layer` and `text_bytes`.
+An item line holds `label`, `page`, `lang`, `height`, `left`, `layer` and `text_bytes`. A note line
+holds `kind`, `macro`, `command`, `line`, `name` and `read`.
 """
 
 from __future__ import annotations
 
 import json
 
-PROTOCOL = 1
+PROTOCOL = 2
 # A JSON line, its newline included. 64 KiB holds the longest sentence a reply carries
 # (`MAX_SENTENCE`) and an item's fields many times over, and costs at most about 3 MiB to parse.
 MAX_LINE = 64 * 1024
@@ -49,6 +53,12 @@ MAX_ITEMS = 200_000
 # Characters. Escaped as JSON, one can take six bytes, so a sentence always fits its line.
 MAX_SENTENCE = 8 * 1024
 MAX_SHORT = 256
+# The notes of one conversion. Past them the worker refuses the source rather than drop any.
+MAX_NOTES = 1_000
+MAX_NOTES_BYTES = 4 * 1024 * 1024
+# What a note says it is. `include`: an `\input` or `\include` in the body; `preamble`: one before
+# `\begin{document}`; `command`: a command that reads a file and that docling does not follow.
+NOTE_KINDS = ("include", "preamble", "command")
 _MAX_COUNT = 10_000_000
 
 
@@ -101,7 +111,9 @@ SCHEMAS = {
     "extract_pdf": {**_ID, "path": lambda v: _text(v, 4096), "first": lambda v: _count(v, 1),
                     "last": lambda v: _count(v, 1)},
     "converted": {**_ID, "bytes": lambda v: _count(v, 0, MAX_MARKDOWN), "pages": _optional(_count),
-                  "status": lambda v: _text(v, MAX_SHORT), "seconds": _number},
+                  "status": lambda v: _text(v, MAX_SHORT), "seconds": _number,
+                  "notes": lambda v: _count(v, 0, MAX_NOTES),
+                  "notes_bytes": lambda v: _count(v, 0, MAX_NOTES_BYTES)},
     "items": {**_ID, "count": lambda v: _count(v, 0, MAX_ITEMS),
               "bytes": lambda v: _count(v, 0, MAX_ITEMS_BYTES)},
     "refused": {**_ID, "reason": lambda v: _text(v, MAX_SENTENCE)},
@@ -118,6 +130,15 @@ ITEM = {
     "left": _optional(_number),
     "layer": lambda v: _text(v, MAX_SHORT),
     "text_bytes": lambda v: _count(v, 0, MAX_ITEMS_BYTES),
+}
+
+NOTE = {
+    "kind": lambda v: type(v) is str and v in NOTE_KINDS,
+    "macro": lambda v: _text(v, MAX_SHORT),
+    "command": lambda v: _text(v, MAX_SHORT),
+    "line": _optional(lambda v: _count(v, 1, MAX_MARKDOWN + 1)),
+    "name": _optional(lambda v: _text(v, MAX_SHORT)),
+    "read": lambda v: type(v) is bool,
 }
 
 
@@ -196,19 +217,46 @@ def text(payload: bytes) -> str:
         raise FrameError("a raw run that is not UTF-8") from None
 
 
-def encode_converted(rid: int, markdown: str, *, pages, status: str, seconds) -> bytes:
-    """A `converted` reply: its header and the markdown. Raises FrameError."""
+def encode_converted(rid: int, markdown: str, *, pages, status: str, seconds,
+                     notes: list[dict] = ()) -> bytes:
+    """A `converted` reply: its header, the markdown and its note lines. Raises FrameError."""
     try:
         payload = markdown.encode("utf-8")
     except UnicodeError:
         raise FrameError("markdown that is not UTF-8") from None
     if len(payload) > MAX_MARKDOWN:
         raise FrameError(f"markdown of {len(payload)} bytes is over the {MAX_MARKDOWN}-byte bound")
+    if len(notes) > MAX_NOTES:
+        raise FrameError(f"{len(notes)} notes, over the {MAX_NOTES} bound")
+    lines = []
+    for note in notes:
+        line = _line(note)
+        _check(_object(line[:-1]), NOTE, "note")
+        lines.append(line)
+    tail = b"".join(lines)
+    if len(tail) > MAX_NOTES_BYTES:
+        raise FrameError(f"notes of {len(tail)} bytes are over the {MAX_NOTES_BYTES}-byte bound")
     header = {"v": PROTOCOL, "type": "converted", "id": rid, "bytes": len(payload),
-              "pages": pages, "status": status, "seconds": seconds}
+              "pages": pages, "status": status, "seconds": seconds, "notes": len(notes),
+              "notes_bytes": len(tail)}
     data = _line(header)
     decode(data[:-1])
-    return data + payload
+    return data + payload + tail
+
+
+def decode_notes(count: int, payload: bytes) -> list[dict]:
+    """The `count` note lines a `converted` header announced, which must fill `payload` exactly.
+    Raises FrameError."""
+    notes, at = [], 0
+    for _ in range(count):
+        end = payload.find(b"\n", at, at + MAX_LINE)
+        if end < 0:
+            raise FrameError("a note line that does not end within its bound or its payload")
+        notes.append(_check(_object(payload[at:end]), NOTE, "note"))
+        at = end + 1
+    if at != len(payload):
+        raise FrameError(f"{len(payload) - at} bytes after the {count} notes the header announced")
+    return notes
 
 
 def encode_items(rid: int, items: list[dict]) -> bytes:

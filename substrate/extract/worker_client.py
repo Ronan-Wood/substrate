@@ -366,12 +366,14 @@ class Worker:
         return data
 
     def _receive(self, deadline: float, limit: int) -> dict:
-        """One reply, header and payload. A `converted` reply gains `markdown`, an `items` reply
-        `items`. Raises WorkerFault."""
+        """One reply, header and payload. A `converted` reply gains `markdown` and `notes`, an
+        `items` reply `items`. Raises WorkerFault."""
         frame = self._line(deadline, limit)
         try:
             if frame["type"] == "converted":
                 frame["markdown"] = frames.text(self._exactly(frame["bytes"], deadline, limit))
+                frame["notes"] = frames.decode_notes(
+                    frame["notes"], self._exactly(frame["notes_bytes"], deadline, limit))
             elif frame["type"] == "items":
                 frame["items"] = frames.decode_items(
                     frame["count"], self._exactly(frame["bytes"], deadline, limit))
