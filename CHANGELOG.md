@@ -298,6 +298,7 @@ Every release of the engine, newest first. The format follows
 
 ### Fixed
 
+- `ingest --pages` now refuses a range that starts past the PDF's last page with exit 2 and one line naming the option and the page count, instead of failing the class policy on a note with no title. `--out` is not created in that case, and an unreadable PDF with `--pages` gives the same read error as any other PDF.
 - **An ingest reads a PDF or a converted document once,** into a private copy that the readers,
   the conversion worker, the coverage probes and the blob store all take, so the checksum, the text
   and the stored original are of the same bytes. Before, the file was read by name at each step,
